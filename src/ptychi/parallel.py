@@ -64,22 +64,10 @@ class MultiprocessMixin:
         """
         chunks = torch.chunk(tensor, self.n_ranks, dim=0)
         if len(chunks) != self.n_ranks:
-            # torch.chunk might return fewer chunks than asked in some cases.
-            chunk_size = tensor.shape[0] // self.n_ranks
-            start = self.rank * chunk_size
-            end = min(start + chunk_size, tensor.shape[0])
-            chunk = tensor[start:end]
-            if return_chunk_sizes:
-                chunk_sizes = [
-                    min(r * chunk_size + chunk_size, tensor.shape[0]) - r * chunk_size
-                    for r in range(self.n_ranks)
-                ]
-        else:
-            chunk = chunks[self.rank]
-            if return_chunk_sizes:
-                chunk_sizes = [len(c) for c in chunks]
+            chunks = torch.tensor_split(tensor, self.n_ranks, dim=0)
+        chunk = chunks[self.rank]
         if return_chunk_sizes:
-            return chunk, chunk_sizes
+            return chunk, [len(c) for c in chunks]
         return chunk
 
     def sync_buffer(
