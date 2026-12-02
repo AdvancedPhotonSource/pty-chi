@@ -1,7 +1,7 @@
 """Dataset placement and distributed plumbing without full reconstructions."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import torch
@@ -12,8 +12,11 @@ import ptychi.parallel as parallel
 from ptychi.device import AcceleratorModuleWrapper
 from ptychi.io_handles import PtychographyDataset
 from ptychi.reconstructors.ad_general import AutodiffReconstructor
-from ptychi.reconstructors.base import IterativeReconstructor
-from ptychi.reconstructors.lsqml import MultiprocessLSQMLReconstructor
+from ptychi.reconstructors.base import (
+    AnalyticalIterativePtychographyReconstructor,
+    IterativeReconstructor,
+)
+from ptychi.reconstructors.lsqml import LSQMLReconstructor, MultiprocessLSQMLReconstructor
 
 pytestmark = pytest.mark.usefixtures("numerical_cpu")
 
@@ -69,6 +72,18 @@ def test_distributed_batch_partition_handles_uneven_batches(rank, expected, monk
     assert sizes == [3, 2]
 
 
+def test_distributed_batch_partition_keeps_remainder_when_chunk_returns_fewer_chunks(monkeypatch):
+    monkeypatch.setattr(parallel, "get_world_size", lambda: 4)
+    batch = torch.arange(9)
+    chunks = []
+    for rank in range(4):
+        monkeypatch.setattr(parallel, "get_rank", lambda: rank)
+        chunk, sizes = parallel.MultiprocessMixin().get_chunk_of_current_rank(batch, return_chunk_sizes=True)
+        assert sizes == [3, 2, 2, 2]
+        chunks.append(chunk)
+    torch.testing.assert_close(torch.cat(chunks), batch)
+
+
 @pytest.mark.parametrize("batching", [api.BatchingModes.RANDOM, api.BatchingModes.COMPACT])
 def test_distributed_lsqml_sums_object_and_averages_other_gradients(batching):
     recon = MultiprocessLSQMLReconstructor.__new__(MultiprocessLSQMLReconstructor)
@@ -81,13 +96,12 @@ def test_distributed_lsqml_sums_object_and_averages_other_gradients(batching):
     recon.dataset = SimpleNamespace(valid_pixel_mask=None)
     recon.indices = []
     recon.dataloader = [None, None]
-    recon.get_chunk_of_current_rank = lambda x, return_chunk_sizes=False: (
-        (x[:2], [2, 1]) if return_chunk_sizes else x[:2]
-    )
+    recon.get_chunk_of_current_rank = lambda x: x[:2]
     recon.prepare_optimizer_closures = Mock()
     recon.forward_model = Mock(return_value=torch.tensor([[[1.0]], [[4.0]]]))
     recon.update_fourier_error = Mock()
     recon.compute_reconstruction_parameter_updates = Mock()
+    recon._synchronize_minibatch_step_sizes = Mock()
     recon.apply_reconstruction_parameter_updates = Mock()
     recon.reconstructor_buffers = Mock()
     recon.parameter_group = Mock()
@@ -99,11 +113,63 @@ def test_distributed_lsqml_sums_object_and_averages_other_gradients(batching):
         assert calls[1].kwargs == {"op": dist.ReduceOp.SUM, "names_to_include": ["object"]}
     else:
         assert len(calls) == 1
-    torch.testing.assert_close(recon.indices[0], torch.tensor([0, 1]))
+    full_indices = torch.tensor([0, 1, 2])
+    torch.testing.assert_close(recon.indices[0], full_indices)
+    torch.testing.assert_close(recon.apply_reconstruction_parameter_updates.call_args.args[0], full_indices)
     torch.testing.assert_close(
         recon.compute_reconstruction_parameter_updates.call_args.args[1],
         torch.tensor([[[1.0]], [[4.0]]]),
     )
+
+
+def test_distributed_lsqml_assembles_step_sizes_from_owned_positions(monkeypatch):
+    monkeypatch.setattr(parallel, "get_rank", lambda: 1)
+    monkeypatch.setattr(parallel, "get_world_size", lambda: 2)
+    recon = MultiprocessLSQMLReconstructor.__new__(MultiprocessLSQMLReconstructor)
+    indices = torch.tensor([4, 2, 0, 1, 3])
+    recon.indices = [indices]
+    recon.reconstructor_buffers = SimpleNamespace(
+        alpha_object_all_pos_all_slices=torch.tensor(
+            [[1., 1.], [8., 16.], [1., 1.], [10., 20.], [1., 1.], [7., 7.]]
+        ),
+        alpha_probe_all_pos=torch.tensor([1., 4., 1., 5., 1., 7.]),
+    )
+
+    def all_reduce(step_sizes):
+        torch.testing.assert_close(step_sizes[:3], torch.zeros((3, 3)))
+        step_sizes[:3] = torch.tensor([[2., 4., 1.], [4., 8., 2.], [6., 12., 3.]])
+
+    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+    recon._synchronize_minibatch_step_sizes(indices, indices[3:])
+
+    torch.testing.assert_close(recon.reconstructor_buffers.alpha_probe_all_pos[indices], torch.arange(1., 6.))
+    torch.testing.assert_close(recon.reconstructor_buffers.alpha_probe_all_pos[5], torch.tensor(7.))
+    torch.testing.assert_close(recon._calculate_final_object_update_step_size(), torch.tensor([6., 12.]))
+
+
+@pytest.mark.parametrize("intensity_rescale", [False, True])
+def test_distributed_lsqml_broadcasts_before_inherited_epoch_hooks(intensity_rescale, monkeypatch):
+    recon = MultiprocessLSQMLReconstructor.__new__(MultiprocessLSQMLReconstructor)
+    recon.current_epoch = 0
+    recon.options = SimpleNamespace(
+        batching_mode=api.BatchingModes.COMPACT, rescale_probe_intensity_in_first_epoch=intensity_rescale,
+    )
+    operations = Mock()
+    recon.parameter_group = operations
+    monkeypatch.setattr(LSQMLReconstructor, "_apply_epoch_parameter_updates", operations.update)
+    monkeypatch.setattr(AnalyticalIterativePtychographyReconstructor, "run_post_epoch_hooks", operations.hooks)
+
+    recon.run_post_epoch_hooks()
+
+    expected = [] if intensity_rescale else [
+        call.synchronize_optimizable_parameter_gradients(op=dist.ReduceOp.SUM, names_to_include=["object"]),
+    ]
+    assert operations.mock_calls == expected + [
+        call.update(),
+        call.synchronize_optimizable_parameter_data(source_rank=0),
+        call.hooks(),
+        call.synchronize_optimizable_parameter_data(source_rank=0),
+    ]
 
 
 def test_autodiff_builds_distributed_forward_model(monkeypatch):
