@@ -620,6 +620,10 @@ class IterativePtychographyReconstructor(IterativeReconstructor, PtychographyRec
             if opr_mode_weights.options.smoothing.is_enabled_on_this_epoch(self.current_epoch):
                 opr_mode_weights.smooth_weights()
             opr_mode_weights.remove_outliers()
+
+            # Fix the scale ambiguity between intensity variation weights and the main probe mode.
+            if opr_mode_weights.options.normalize_intensity_variation:
+                opr_mode_weights.normalize_intensity_variation(probe)
             
             # Position affine transformation constraint.
             if (
