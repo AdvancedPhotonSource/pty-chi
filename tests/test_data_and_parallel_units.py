@@ -148,7 +148,7 @@ def test_distributed_lsqml_assembles_step_sizes_from_owned_positions(monkeypatch
 
 
 @pytest.mark.parametrize("intensity_rescale", [False, True])
-def test_distributed_lsqml_broadcasts_before_inherited_epoch_hooks(intensity_rescale, monkeypatch):
+def test_distributed_lsqml_broadcasts_before_inherited_and_registered_hooks(intensity_rescale, monkeypatch):
     recon = MultiprocessLSQMLReconstructor.__new__(MultiprocessLSQMLReconstructor)
     recon.current_epoch = 0
     recon.options = SimpleNamespace(
@@ -156,8 +156,11 @@ def test_distributed_lsqml_broadcasts_before_inherited_epoch_hooks(intensity_res
     )
     operations = Mock()
     recon.parameter_group = operations
+    recon._custom_post_epoch_hooks = []
+    recon.register_post_epoch_hook(operations.callback)
+    monkeypatch.setattr(recon, "clear_optimizer_closures", operations.clear_closures)
     monkeypatch.setattr(LSQMLReconstructor, "_apply_epoch_parameter_updates", operations.update)
-    monkeypatch.setattr(AnalyticalIterativePtychographyReconstructor, "run_post_epoch_hooks", operations.hooks)
+    monkeypatch.setattr(AnalyticalIterativePtychographyReconstructor, "run_builtin_post_epoch_hooks", operations.hooks)
 
     recon.run_post_epoch_hooks()
 
@@ -169,6 +172,8 @@ def test_distributed_lsqml_broadcasts_before_inherited_epoch_hooks(intensity_res
         call.synchronize_optimizable_parameter_data(source_rank=0),
         call.hooks(),
         call.synchronize_optimizable_parameter_data(source_rank=0),
+        call.clear_closures(),
+        call.callback(0, operations),
     ]
 
 
