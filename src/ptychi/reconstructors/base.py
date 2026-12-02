@@ -1,7 +1,7 @@
 # Copyright © 2025 UChicago Argonne, LLC All right reserved
 # Full license accessible at https://github.com//AdvancedPhotonSource/pty-chi/blob/main/LICENSE
 
-from typing import Optional, Tuple, Sequence, TYPE_CHECKING, Any
+from typing import Optional, Tuple, Sequence, TYPE_CHECKING, Any, Callable
 import logging
 
 import pandas as pd
@@ -23,6 +23,8 @@ from ptychi.parallel import MultiprocessMixin
 if TYPE_CHECKING:
     import ptychi.data_structures.parameter_group as pg
     import ptychi.api as api
+
+_EpochHook = Callable[[int, "pg.ParameterGroup"], None]
 
 logger = logging.getLogger(__name__)
 
@@ -294,6 +296,8 @@ class IterativeReconstructor(Reconstructor):
             )()
         self.current_epoch = 0
         self.current_minibatch = 0
+        self._custom_pre_epoch_hooks: list[_EpochHook] = []
+        self._custom_post_epoch_hooks: list[_EpochHook] = []
 
     def build(self) -> None:
         super().build()
@@ -417,6 +421,33 @@ class IterativeReconstructor(Reconstructor):
         for parameter in self.parameter_group.get_all_reconstruct_parameters():
             parameter._automatic_optimizer_closure = None
 
+    def register_pre_epoch_hook(self, hook: _EpochHook) -> None:
+        """Register ``hook(epoch, parameter_group)`` before built-in epoch preparation.
+
+        The callback receives the zero-based epoch and live parameter group.
+        Callbacks run in registration order with gradient tracking disabled and
+        persist across runs of this reconstructor.
+        """
+        if not callable(hook):
+            raise TypeError("An epoch hook must be callable.")
+        self._custom_pre_epoch_hooks.append(hook)
+
+    def register_post_epoch_hook(self, hook: _EpochHook) -> None:
+        """Register ``hook(epoch, parameter_group)`` after built-in epoch updates.
+
+        The callback runs before step-size schedulers and epoch reporting, with
+        the same arguments and registration semantics as a pre-epoch hook.
+        """
+        if not callable(hook):
+            raise TypeError("An epoch hook must be callable.")
+        self._custom_post_epoch_hooks.append(hook)
+
+    def _run_registered_epoch_hooks(self, hooks: list[_EpochHook]) -> None:
+        if hooks:
+            with torch.no_grad():
+                for hook in tuple(hooks):
+                    hook(self.current_epoch, self.parameter_group)
+
     def run_pre_run_hooks(self) -> None:
         pass
 
@@ -424,12 +455,27 @@ class IterativeReconstructor(Reconstructor):
         pass
 
     def run_pre_epoch_hooks(self) -> None:
+        """Run registered pre-epoch hooks before the reconstructor's preparation."""
+        self._run_registered_epoch_hooks(self._custom_pre_epoch_hooks)
+        self.run_builtin_pre_epoch_hooks()
+
+    def run_builtin_pre_epoch_hooks(self) -> None:
+        """Prepare for the epoch in the reconstructor subclass."""
         pass
 
     def run_post_update_hooks(self) -> None:
         pass
 
     def run_post_epoch_hooks(self) -> None:
+        """Finish the epoch and clear optimizer closures before registered hooks."""
+        try:
+            self.run_builtin_post_epoch_hooks()
+        finally:
+            self.clear_optimizer_closures()
+        self._run_registered_epoch_hooks(self._custom_post_epoch_hooks)
+
+    def run_builtin_post_epoch_hooks(self) -> None:
+        """Apply the reconstructor subclass's end-of-epoch operations."""
         pass
 
     def step_all_step_size_schedulers(self) -> None:
@@ -454,10 +500,7 @@ class IterativeReconstructor(Reconstructor):
                     self.clear_optimizer_closures()
                 self.run_post_update_hooks()
                 self.current_minibatch += 1
-            try:
-                self.run_post_epoch_hooks()
-            finally:
-                self.clear_optimizer_closures()
+            self.run_post_epoch_hooks()
             self.step_all_step_size_schedulers()
             self.loss_tracker.conclude_epoch(epoch=self.current_epoch)
             self.loss_tracker.print_latest()
@@ -534,7 +577,7 @@ class IterativePtychographyReconstructor(IterativeReconstructor, PtychographyRec
                 sampling=sampling,
             )
 
-    def run_pre_epoch_hooks(self) -> None:
+    def run_builtin_pre_epoch_hooks(self) -> None:
         with torch.no_grad():
             self.update_preconditioners()
             
@@ -542,7 +585,7 @@ class IterativePtychographyReconstructor(IterativeReconstructor, PtychographyRec
     def orthogonalize_incoherent_probe_modes(self) -> None:
         self.parameter_group.probe.constrain_incoherent_modes_orthogonality()
 
-    def run_post_epoch_hooks(self) -> None:
+    def run_builtin_post_epoch_hooks(self) -> None:
         with torch.no_grad():
             probe = self.parameter_group.probe
             object_ = self.parameter_group.object
@@ -828,9 +871,9 @@ class AnalyticalIterativePtychographyReconstructor(
             response.accumulate_least_squares_statistics(intensity, y_true, mask)
         response.apply_least_squares_update(self.parameter_group.probe)
 
-    def run_post_epoch_hooks(self) -> None:
+    def run_builtin_post_epoch_hooks(self) -> None:
         with torch.no_grad():
-            super().run_post_epoch_hooks()
+            super().run_builtin_post_epoch_hooks()
 
             object_ = self.parameter_group.object
 

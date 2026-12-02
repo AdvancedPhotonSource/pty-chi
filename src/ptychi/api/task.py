@@ -1,7 +1,7 @@
 # Copyright © 2025 UChicago Argonne, LLC All right reserved
 # Full license accessible at https://github.com//AdvancedPhotonSource/pty-chi/blob/main/LICENSE
 
-from typing import Literal, Optional, Union, overload
+from typing import Literal, Optional, Union, cast, overload
 import dataclasses
 from dataclasses import dataclass
 from types import TracebackType
@@ -24,7 +24,7 @@ import ptychi.data_structures.parameter_group as paramgrp
 from ptychi.data_structures.detector_response import DetectorResponse
 import ptychi.maps as maps
 from ptychi.io_handles import PtychographyDataset
-from ptychi.reconstructors.base import Reconstructor
+from ptychi.reconstructors.base import IterativeReconstructor
 from ptychi.utils import to_tensor
 import ptychi.utils as utils
 import ptychi.maths as pmath
@@ -177,7 +177,7 @@ class PtychographyTask(Task):
         self.probe_positions = None
         self.opr_mode_weights = None
         self.detector_response = None
-        self.reconstructor: Reconstructor | None = None
+        self.reconstructor: IterativeReconstructor | None = None
 
         self._task_data = self._resolve_task_data(
             diffraction_data=diffraction_data,
@@ -702,7 +702,7 @@ class PtychographyTask(Task):
             "options": self.reconstructor_options,
         }
 
-        self.reconstructor = reconstructor_class(**reconstructor_kwargs)
+        self.reconstructor = cast(IterativeReconstructor, reconstructor_class(**reconstructor_kwargs))
         self.reconstructor.build()
 
     def run(self, n_epochs: int = None, reset_timer_globals: bool = True):

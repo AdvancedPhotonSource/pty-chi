@@ -53,8 +53,8 @@ class AutodiffPtychographyReconstructor(AutodiffReconstructor, IterativePtychogr
             self.forward_model_params["simulated_intensity_binning_factor"] = factor
         return super().build_forward_model()
     
-    def run_pre_epoch_hooks(self) -> None:
-        super().run_pre_epoch_hooks()
+    def run_builtin_pre_epoch_hooks(self) -> None:
+        super().run_builtin_pre_epoch_hooks()
         self.set_requires_grad()
                     
     def set_requires_grad(self):
