@@ -1,5 +1,8 @@
-Custom forward models and reconstruction parameters
-===================================================
+Customizing Pty-Chi
+===================
+
+Custom forward models
+---------------------
 
 Pty-Chi's automatic differentiation (AD) reconstructors can be used with custom
 forward models. This is useful when the measurement process includes effects
@@ -12,11 +15,11 @@ For ptychography, use ``AutodiffPtychographyReconstructor`` or its high-level
 interface, ``api.AutodiffPtychographyOptions`` and ``PtychographyTask``. This
 reconstructor includes ptychography-specific constraints and regularizers. For
 other forward problems, you can use ``AutodiffReconstructor`` directly, as
-described at the end of this page.
+described below.
 
 
 Using a custom forward model
-----------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Suppose the measured diffraction patterns contain a spatially uniform background.
 The predicted intensity is then
@@ -102,7 +105,7 @@ described below.
 
 
 Adding a reconstruction parameter
----------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Each reconstruction parameter in Pty-Chi is represented by a
 ``ReconstructParameter`` object. It stores the parameter tensor, its optimizer,
@@ -228,7 +231,7 @@ parameterization and initialization should reflect the measurement process.
 
 
 Using the general AD reconstructor
-----------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 For a model that does not use the ptychographic simulation, inherit from
 ``ptychi.forward_models.ForwardModel`` and implement ``forward``. Call
@@ -278,7 +281,77 @@ are used in device-side calculations.
 The general AD reconstructor handles the loss, differentiation, and optimizer
 steps. Ptychography-specific constraints and regularizers belong to
 ``AutodiffPtychographyReconstructor``. If you need additional constraints for a
-custom parameter, implement them in a reconstructor hook. When extending
-ptychography hooks, call the parent implementation to retain the existing
-behavior. Defining a ``post_update_hook`` on the new parameter alone does not
-schedule it for execution.
+custom parameter, you can register an epoch hook as described below. To extend
+the built-in epoch operations in a reconstructor subclass, override
+``run_builtin_pre_epoch_hooks()`` or ``run_builtin_post_epoch_hooks()`` and call
+the parent implementation to retain its behavior. If your subclass currently
+overrides ``run_pre_epoch_hooks()`` or ``run_post_epoch_hooks()``, use the
+corresponding built-in method name in the override and in its ``super()`` call.
+The wrappers run both the built-in and registered hooks.
+Defining a ``post_update_hook`` on the new parameter alone does not schedule
+it for execution.
+
+
+Custom epoch hooks
+------------------
+
+In an iterative reconstruction engine, some operations are performed
+once per epoch. For example, the reconstructor may orthogonalize the probe
+modes after processing the last minibatch.
+
+You can add your own operations by registering a function called an epoch hook.
+A pre-epoch hook can change a parameter before it is used in that epoch. A
+post-epoch hook can apply a constraint to the object or probe after the
+reconstructor has updated it.
+
+After creating a ``PtychographyTask``, you can register a function using
+``task.reconstructor.register_pre_epoch_hook(hook)`` or
+``task.reconstructor.register_post_epoch_hook(hook)``. A pre-epoch hook runs
+after any one-time setup and before the preparation for that epoch. A
+post-epoch hook runs after the last minibatch and after any built-in epoch
+updates and synchronization between ranks. The step-size schedulers and loss
+reporting run afterward. The reported loss comes from the minibatches
+processed in that epoch.
+
+The function should accept two arguments, ``epoch`` and ``parameter_group``, and
+return ``None``. Epochs are counted from 0, and the count continues when you
+call ``task.run()`` again. The reconstructor passes its parameter group, which
+contains the object, probe, probe positions, OPR mode weights, detector response,
+and any additional parameters defined for your model.
+
+You can get the object data, for example, using ``parameter_group.object.data``.
+To change the object, use ``parameter_group.object.set_data(new_data)``. You may
+also use methods of the parameter object to apply updates or constraints. Hooks
+run with gradient tracking disabled. Keep the same parameter objects and use
+tensors with the same shape, dtype, and device. For example, if you change the
+probe positions, give the y-coordinate first and use object-pixel units. See
+:doc:`data_structures` for the tensor shapes. If you use compact batching, the
+reconstructor updates the clusters on its usual schedule.
+
+In the example below, a post-epoch hook caps the object amplitude at 1 while
+preserving its phase. The hook applies the constraint starting at epoch 5, the
+sixth epoch of the reconstruction.
+
+.. code-block:: python
+
+    def limit_object_amplitude(epoch, parameter_group):
+        if epoch >= 5:
+            obj = parameter_group.object
+            value = obj.data
+            obj.set_data(value / value.abs().clamp_min(1.0))
+
+
+    task.reconstructor.register_post_epoch_hook(limit_object_amplitude)
+    task.run()
+
+You can register multiple hooks for the same point in the epoch. The
+reconstructor calls them in the order in which you registered them and keeps
+them for subsequent calls to ``task.run()``. If a hook registers another hook
+of the same kind, the new one runs the next time those hooks are called. If
+a hook raises an exception, the run stops and any changes already made to
+the parameters remain in effect.
+
+When using ``torchrun``, register the hooks on every rank. If multiple ranks
+store the same parameter, each rank should apply the same update to it. You
+may use a distributed collective to share values across ranks before applying
+the update. See :doc:`devices` for multi-process setup.

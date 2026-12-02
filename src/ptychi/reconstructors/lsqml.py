@@ -1764,15 +1764,15 @@ class LSQMLReconstructor(AnalyticalIterativePtychographyReconstructor):
     def run_pre_run_hooks(self) -> None:
         self.prepare_data()
 
-    def run_pre_epoch_hooks(self) -> None:
-        super().run_pre_epoch_hooks()
+    def run_builtin_pre_epoch_hooks(self) -> None:
+        super().run_builtin_pre_epoch_hooks()
         self.accumulated_fourier_error = 0.0
         self.indices = []
 
     @timer()
-    def run_post_epoch_hooks(self) -> None:
+    def run_builtin_post_epoch_hooks(self) -> None:
         self._apply_epoch_parameter_updates()
-        super().run_post_epoch_hooks()
+        super().run_builtin_post_epoch_hooks()
 
     def _apply_epoch_parameter_updates(self) -> None:
         """Finish the LSQML updates before applying shared epoch constraints."""
@@ -1985,6 +1985,6 @@ class MultiprocessLSQMLReconstructor(LSQMLReconstructor, MultiprocessMixin):
             self.parameter_group.synchronize_optimizable_parameter_data(source_rank=0)
             super().update_detector_response()
 
-    def run_post_epoch_hooks(self) -> None:
-        super().run_post_epoch_hooks()
+    def run_builtin_post_epoch_hooks(self) -> None:
+        super().run_builtin_post_epoch_hooks()
         self.parameter_group.synchronize_optimizable_parameter_data(source_rank=0)
