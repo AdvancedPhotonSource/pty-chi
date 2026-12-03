@@ -44,7 +44,8 @@ def test_normalize_intensity_variation_keeps_unique_probes():
     assert torch.isclose(weights.data[:, 0].mean(), torch.tensor(1.0))
     assert torch.allclose(weights.data[:, 1:], weights_data[:, 1:])
     assert torch.allclose(probe.get_unique_probes(weights.data, mode_to_apply=0), unique_probes)
-    
+
+
 @pytest.mark.parametrize(
     "residue_amplitude, mode_amplitude",
     [pytest.param(0.0, 2.0, id="zero-update"), pytest.param(0.5, 1.0, id="cancellation")],
