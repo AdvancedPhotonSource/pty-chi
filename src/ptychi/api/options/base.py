@@ -1145,6 +1145,17 @@ class OPRModeWeightsOptions(ParameterOptions):
     lower bound is applied.
     """
 
+    normalize_intensity_variation: bool = False
+    """
+    If True, after each epoch divide the weights of the primary (0th) OPR mode by
+    their mean and multiply the primary OPR mode of the first incoherent mode by
+    the same factor. The unique probes are unchanged; this removes the scale
+    ambiguity between the intensity variation weights and the main probe mode,
+    which otherwise lets the mean weight drift (with the probe power constraint
+    enabled, the main mode shrinks to compensate). Only applies when the probe
+    has multiple OPR modes.
+    """
+
     smoothing: OPRModeWeightsSmoothingOptions = dataclasses.field(
         default_factory=OPRModeWeightsSmoothingOptions
     )

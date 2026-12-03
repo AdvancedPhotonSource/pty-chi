@@ -107,6 +107,29 @@ class OPRModeWeights(dsbase.ReconstructParameter):
         super().step_optimizer(*args, **kwargs)
         self.apply_primary_mode_weight_floor()
 
+    @torch.no_grad()
+    def normalize_intensity_variation(self, probe: "Probe"):
+        """
+        Normalize the primary (0th) OPR mode weights to a mean of 1, moving the mean
+        into the primary OPR mode of the first incoherent mode so that the unique
+        probes are unchanged.
+        """
+        if not probe.has_multiple_opr_modes:
+            return
+        weights = self.data
+        mean_weight = weights[:, 0].mean()
+        if not (torch.isfinite(mean_weight) and mean_weight > 0):
+            logger.warning(
+                "Intensity variation normalization skipped because the mean primary "
+                "OPR mode weight is {}.".format(mean_weight.item())
+            )
+            return
+        weights[:, 0] = weights[:, 0] / mean_weight
+        self.set_data(weights)
+        probe.set_data(
+            probe.get_mode_and_opr_mode(mode=0, opr_mode=0) * mean_weight, slicer=(0, 0)
+        )
+
     def process_optimizer_gradients(self) -> None:
         if self.tensor.grad is None:
             return
