@@ -310,10 +310,16 @@ class OPRModeWeights(dsbase.ReconstructParameter):
             eigenmode_update = torch.mean(
                 residue_update * torch.mean(proj, dim=(-2, -1), keepdim=True), dim=0
             )
-            eigenmode_i = eigenmode_i + relax_u * eigenmode_update / (
-                pmath.mnorm(eigenmode_update.view(-1))
+            update_norm = pmath.mnorm(eigenmode_update.view(-1))
+            eps = torch.finfo(update_norm.dtype).eps
+            updated_eigenmode = eigenmode_i + relax_u * eigenmode_update / update_norm.clamp_min(eps)
+            updated_norm = pmath.mnorm(updated_eigenmode.view(-1))
+            # Retain the previous mode for a zero update or near-total cancellation.
+            eigenmode_i = torch.where(
+                (update_norm > 0) & (updated_norm >= eps),
+                updated_eigenmode / updated_norm.clamp_min(eps),
+                eigenmode_i,
             )
-            eigenmode_i = eigenmode_i / pmath.mnorm(eigenmode_i.view(-1))
 
         if update_weights:
             # Update weights using Eq. 23a.
