@@ -6,6 +6,7 @@ from typing import Optional, TYPE_CHECKING
 import torch
 from torch.utils.data import Dataset
 
+from ptychi.api.enums import NearFieldPropagators
 from ptychi.utils import get_constrained_pixel_mask
 from ptychi.reconstructors.ad_general import AutodiffReconstructor
 from ptychi.reconstructors.base import IterativePtychographyReconstructor
@@ -51,6 +52,9 @@ class AutodiffPtychographyReconstructor(AutodiffReconstructor, IterativePtychogr
         if factor != 1:
             # Passed only when used, so custom forward models need not accept it.
             self.forward_model_params["simulated_intensity_binning_factor"] = factor
+        propagator = self.options.forward_model_options.near_field_propagator
+        if propagator != NearFieldPropagators.UNSELECTED:
+            self.forward_model_params["near_field_propagator"] = propagator
         return super().build_forward_model()
     
     def run_builtin_pre_epoch_hooks(self) -> None:

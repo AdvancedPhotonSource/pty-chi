@@ -18,7 +18,7 @@ from ptychi.propagate import (
 )
 from ptychi.metrics import MSELossOfSqrt, validate_predicted_intensity
 import ptychi.image_proc as ip
-from ptychi.api.enums import ShiftOperators
+from ptychi.api.enums import NearFieldPropagators, ShiftOperators
 from ptychi.timing.timer_utils import timer
 from ptychi.utils import move_nested_tensors_to_device, get_constrained_pixel_mask
 
@@ -27,6 +27,73 @@ if TYPE_CHECKING:
     import ptychi.data_structures.base as dsbase
     
 logger = logging.getLogger(__name__)
+
+NEAR_FIELD_PROPAGATOR_CLASSES = {
+    NearFieldPropagators.ANGULAR_SPECTRUM: AngularSpectrumPropagator,
+    NearFieldPropagators.FRESNEL_TRANSFORM: FresnelTransformPropagator,
+}
+
+NEAR_FIELD_PROPAGATOR_CHOICE = (
+    "Choose ANGULAR_SPECTRUM if the pixel size is the detector pitch divided by "
+    "`simulated_intensity_binning_factor` U, or FRESNEL_TRANSFORM if it is "
+    "U * wavelength * abs(distance) / (N * detector pitch) on a wave grid of N pixels."
+)
+
+
+def resolve_near_field_propagator(
+    parameters: WavefieldPropagatorParameters, propagator: NearFieldPropagators
+) -> NearFieldPropagators:
+    """Return the near-field propagator to use for the ``near_field_propagator`` option.
+
+    An explicit choice is returned unchanged. UNSELECTED returns the propagator that the
+    deprecated automatic selection picks: the Fresnel transform if the angular spectrum is
+    undersampled along either axis, and the angular spectrum otherwise.
+    """
+    propagator = NearFieldPropagators(propagator)
+    if propagator != NearFieldPropagators.UNSELECTED:
+        return propagator
+    # TODO: Remove the automatic selection in 2.8.0 (two releases after 2.6.0). UNSELECTED
+    # in the near field should then raise an error that includes NEAR_FIELD_PROPAGATOR_CHOICE.
+    if parameters.is_fresnel_transform_preferrable():
+        return NearFieldPropagators.FRESNEL_TRANSFORM
+    return NearFieldPropagators.ANGULAR_SPECTRUM
+
+
+def get_implied_detector_pitch_m(
+    parameters: WavefieldPropagatorParameters,
+    propagator: NearFieldPropagators,
+    binning_factor: int,
+) -> tuple[float, float]:
+    """Detector pitch in meters, ordered (y, x), that a near-field propagator implies for the
+    detector after summing ``binning_factor`` x ``binning_factor`` blocks of its output."""
+    propagator_class = NEAR_FIELD_PROPAGATOR_CLASSES[NearFieldPropagators(propagator)]
+    pitch_y, pitch_x = propagator_class.get_output_pixel_size_m(parameters)
+    return binning_factor * pitch_y, binning_factor * pitch_x
+
+
+def _format_lengths_m(lengths: tuple[float, float]) -> str:
+    """Format a (y, x) pair of lengths in meters, as one value when they are equal."""
+    if lengths[0] == lengths[1]:
+        return f"{lengths[0]:.6g} m"
+    return f"{lengths[0]:.6g} m (y) x {lengths[1]:.6g} m (x)"
+
+
+def get_implicit_near_field_propagator_warning(
+    parameters: WavefieldPropagatorParameters,
+    propagator: NearFieldPropagators,
+    binning_factor: int,
+) -> str:
+    """Deprecation warning for an UNSELECTED near-field propagator, naming the propagator
+    the automatic selection picked and the detector pitch it implies."""
+    pitch = get_implied_detector_pitch_m(parameters, propagator, binning_factor)
+    return (
+        "`forward_model_options.near_field_propagator` is UNSELECTED, so the near-field "
+        f"propagator was selected automatically: {propagator.name}, which implies a detector "
+        f"pitch of {_format_lengths_m(pitch)} (`simulated_intensity_binning_factor` = "
+        f"{binning_factor}). Automatic selection is deprecated and will be removed. Set "
+        f"`near_field_propagator` to {propagator.name} to keep this behavior. "
+        f"{NEAR_FIELD_PROPAGATOR_CHOICE}"
+    )
 
 
 @dataclasses.dataclass
@@ -176,6 +243,7 @@ class PlanarPtychographyForwardModel(ForwardModel):
         low_memory_mode: bool = False,
         shift_operator: ShiftOperators = ShiftOperators.AUTO,
         simulated_intensity_binning_factor: int = 1,
+        near_field_propagator: NearFieldPropagators = NearFieldPropagators.UNSELECTED,
         *args,
         **kwargs,
     ) -> None:
@@ -226,6 +294,12 @@ class PlanarPtychographyForwardModel(ForwardModel):
             pixels per detector pixel along each axis. Each factor x factor block of
             the propagated intensity is summed into one pixel, before any detector
             cropping.
+        near_field_propagator : NearFieldPropagators
+            The free-space propagator at a finite propagation distance: ANGULAR_SPECTRUM
+            or FRESNEL_TRANSFORM. Must be UNSELECTED in the far field. UNSELECTED in the
+            near field selects one automatically, with a deprecation warning. The
+            detector pitch the propagator implies is logged at the DEBUG level, and a
+            warning is logged when the propagator is undersampled.
         """
         super().__init__(
             parameter_group, retain_intermediates=retain_intermediates, detector_size=detector_size, 
@@ -256,7 +330,9 @@ class PlanarPtychographyForwardModel(ForwardModel):
 
         self.wavelength_m = wavelength_m
         self.free_space_propagation_distance_m = free_space_propagation_distance_m
-        
+        self.near_field_propagator = NearFieldPropagators(near_field_propagator)
+        self._reported_propagator_parameters = None
+
         self.shift_operator = ShiftOperators(shift_operator)
         self._apply_subpixel_shifts_on_probe = apply_subpixel_shifts_on_probe
         self.subpixel_shift_all_probe_modes = subpixel_shift_all_probe_modes
@@ -746,6 +822,11 @@ class PlanarPtychographyForwardModel(ForwardModel):
         
     def build_free_space_propagator(self):
         if self.free_space_propagation_distance_m == torch.inf:
+            if self.near_field_propagator != NearFieldPropagators.UNSELECTED:
+                raise ValueError(
+                    "`near_field_propagator` applies only at a finite propagation distance. "
+                    "Leave it UNSELECTED for far-field data."
+                )
             self.free_space_propagator = FourierPropagator()
         else:
             params = WavefieldPropagatorParameters.create_simple(
@@ -758,11 +839,45 @@ class PlanarPtychographyForwardModel(ForwardModel):
             )
             # TODO: AngularSpectrumPropagator uses analytical transfer function. Using the FFT
             # of real-space impulse response might offer better sampling for large propagation distances.
-            if params.is_fresnel_transform_preferrable():
-                self.free_space_propagator = FresnelTransformPropagator(params)
+            propagator = resolve_near_field_propagator(params, self.near_field_propagator)
+            self.free_space_propagator = NEAR_FIELD_PROPAGATOR_CLASSES[propagator](params)
+            self.report_near_field_propagator(params, propagator)
+
+    def report_near_field_propagator(
+        self, parameters: WavefieldPropagatorParameters, propagator: NearFieldPropagators
+    ) -> None:
+        """Log the detector pitch the near-field propagator implies, and warn about an
+        automatic selection or an undersampled propagator, once per geometry."""
+        if parameters == self._reported_propagator_parameters:
+            return
+        self._reported_propagator_parameters = parameters
+        factor = self.simulated_intensity_binning_factor
+        if self.near_field_propagator == NearFieldPropagators.UNSELECTED:
+            logger.warning(
+                get_implicit_near_field_propagator_warning(parameters, propagator, factor)
+            )
+        grid = f"{parameters.height_px} x {parameters.width_px}"
+        pixel_size = (parameters.pixel_height_m, parameters.pixel_width_m)
+        logger.debug(
+            f"Near-field propagation uses {propagator.name} on a {grid} wave grid with pixel "
+            f"size {_format_lengths_m(pixel_size)}; with `simulated_intensity_binning_factor` "
+            f"= {factor} this implies a detector pitch of "
+            f"{_format_lengths_m(get_implied_detector_pitch_m(parameters, propagator, factor))}."
+        )
+        undersampled = NEAR_FIELD_PROPAGATOR_CLASSES[propagator].get_undersampled_axes(parameters)
+        if undersampled:
+            if propagator == NearFieldPropagators.ANGULAR_SPECTRUM:
+                condition = "at least 1, or its transfer function aliases"
             else:
-                self.free_space_propagator = AngularSpectrumPropagator(params)
-                
+                condition = "at most 1, or its input quadratic phase aliases"
+            ratios = ", ".join(f"{ratio:.4g} ({axis})" for axis, ratio in undersampled.items())
+            logger.warning(
+                f"{propagator.name} is undersampled on the {grid} wave grid: N * dx**2 / "
+                f"(wavelength * abs(distance)) is {ratios} but must be {condition}. "
+                "`ptychi.utils.get_suggested_wave_grid_size` gives the smallest wave grid "
+                "that samples both propagators at the detector pitch."
+            )
+
     def extract_object_patches(self, indices: Tensor) -> Tensor:
         object_on_probe_grid = self.get_probe_grid_object()
         positions = self.probe_positions.tensor[indices]

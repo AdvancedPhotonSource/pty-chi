@@ -23,6 +23,15 @@ BooleanTensor: TypeAlias = torch.Tensor
 ComplexTensor: TypeAlias = torch.Tensor
 RealTensor: TypeAlias = torch.Tensor
 
+PROPAGATOR_SAMPLING_RTOL = 1e-6
+"""Relative tolerance of the near-field sampling conditions.
+
+Shared by the forward model's sampling check and
+:func:`ptychi.utils.get_suggested_wave_grid_size`, so that a grid on the boundary passes
+both. It is looser than float64 roundoff so that a pixel size or detector pitch stored as
+float32, which is off by up to 6e-8, still passes.
+"""
+
 
 @dataclass(frozen=True)
 class WavefieldPropagatorParameters:
@@ -131,23 +140,41 @@ class WavefieldPropagatorParameters:
         FY, FX = torch.meshgrid(fy, fx, indexing="ij")
         return FY.detach(), FX.detach()
     
-    def is_fresnel_transform_preferrable(self) -> bool:
-        """Whether the Fresnel transform samples this geometry better than angular spectrum.
+    def get_sampling_ratios(self) -> tuple[float, float]:
+        """Per-axis ``N * dx**2 / (lambda * abs(z))``, ordered (y, x).
 
-        Angular spectrum keeps the source pixel pitch, so it is correctly sampled only
-        while the conjugate-plane pitch ``lambda |z| / (N dx)`` is no coarser than the
-        source pitch. Tested per axis and resolved conservatively, so an anisotropic
-        geometry is never aliased on its narrow axis. For square pixels this reduces to
-        ``abs(fresnel_number) < 1 / N``.
+        Angular spectrum keeps the pixel size, so it is correctly sampled along an axis
+        while the conjugate-plane pitch ``lambda * abs(z) / (N * dx)`` is no coarser than
+        the pixel size: a ratio of at least 1. The Fresnel transform is correctly sampled
+        while the ratio is at most 1, which keeps its input quadratic phase below the
+        Nyquist frequency; its output pitch, the same ``lambda * abs(z) / (N * dx)``, is
+        then no finer than the pixel size. At 1 both are sampled and give the same output
+        pitch.
 
         Uses the magnitude of the distance: the sampling requirement does not depend on
         which way the wavefield travels.
+
+        Raises
+        ------
+        ZeroDivisionError
+            When the propagation distance is zero.
         """
         distance_wlu = abs(self.propagation_distance_wlu)
         return (
-            self.pixel_width_wlu**2 / distance_wlu < 1 / self.width_px
-            or self.pixel_height_wlu**2 / distance_wlu < 1 / self.height_px
+            self.pixel_height_wlu**2 / distance_wlu * self.height_px,
+            self.pixel_width_wlu**2 / distance_wlu * self.width_px,
         )
+
+    def is_fresnel_transform_preferrable(self) -> bool:
+        """Whether the Fresnel transform samples this geometry better than angular spectrum.
+
+        True when the angular spectrum is undersampled along either axis (a sampling ratio
+        below 1, see :meth:`get_sampling_ratios`), so an anisotropic geometry is never
+        aliased on its narrow axis. For square pixels this reduces to
+        ``abs(fresnel_number) < 1 / N``. This is the rule of the deprecated automatic
+        near-field propagator selection.
+        """
+        return any(ratio < 1 for ratio in self.get_sampling_ratios())
 
 
 class WavefieldPropagator(ABC, torch.nn.Module):
@@ -212,6 +239,20 @@ class FourierPropagator(WavefieldPropagator):
 
 
 class AngularSpectrumPropagator(WavefieldPropagator):
+    @staticmethod
+    def get_output_pixel_size_m(parameters: WavefieldPropagatorParameters) -> tuple[float, float]:
+        """Output-plane pixel size in meters, ordered (y, x): the source pixel size."""
+        return parameters.pixel_height_m, parameters.pixel_width_m
+
+    @staticmethod
+    def get_undersampled_axes(
+        parameters: WavefieldPropagatorParameters, rtol: float = PROPAGATOR_SAMPLING_RTOL
+    ) -> dict[str, float]:
+        """Axes (``"y"``, ``"x"``) whose sampling ratio is below ``1 - rtol``, mapped to the
+        ratio; see :meth:`WavefieldPropagatorParameters.get_sampling_ratios`."""
+        ratios = zip(("y", "x"), parameters.get_sampling_ratios())
+        return {axis: ratio for axis, ratio in ratios if ratio < 1 - rtol}
+
     def __init__(self, parameters: WavefieldPropagatorParameters) -> None:
         super().__init__()
 
@@ -264,10 +305,30 @@ class FresnelTransformPropagator(WavefieldPropagator):
     """Direct Fresnel transform; centered in, centered out.
 
     The output plane has pixel pitch ``lambda |z| / (N dx)`` rather than the source pitch,
-    unlike :class:`AngularSpectrumPropagator`, which preserves it. Callers that care about
-    the physical scale of the output must account for that themselves; it is not reported.
-    Output coordinates increase along both axes for either sign of the distance.
+    unlike :class:`AngularSpectrumPropagator`, which preserves it; see
+    :meth:`get_output_pixel_size_m`. Output coordinates increase along both axes for
+    either sign of the distance.
     """
+
+    @staticmethod
+    def get_output_pixel_size_m(parameters: WavefieldPropagatorParameters) -> tuple[float, float]:
+        """Output-plane pixel size in meters, ordered (y, x): ``lambda |z| / (N dx)``."""
+        distance_wlu = abs(parameters.propagation_distance_wlu)
+        return (
+            parameters.wavelength_m * distance_wlu
+            / (parameters.height_px * parameters.pixel_height_wlu),
+            parameters.wavelength_m * distance_wlu
+            / (parameters.width_px * parameters.pixel_width_wlu),
+        )
+
+    @staticmethod
+    def get_undersampled_axes(
+        parameters: WavefieldPropagatorParameters, rtol: float = PROPAGATOR_SAMPLING_RTOL
+    ) -> dict[str, float]:
+        """Axes (``"y"``, ``"x"``) whose sampling ratio is above ``1 + rtol``, mapped to the
+        ratio; see :meth:`WavefieldPropagatorParameters.get_sampling_ratios`."""
+        ratios = zip(("y", "x"), parameters.get_sampling_ratios())
+        return {axis: ratio for axis, ratio in ratios if ratio > 1 + rtol}
 
     def __init__(self, parameters: WavefieldPropagatorParameters) -> None:
         super().__init__()

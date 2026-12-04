@@ -99,6 +99,26 @@ the old option fields such as ``options.data_options.data`` and
 ``DeprecationWarning`` when ``PtychographyTask`` resolves them.
 
 
+Near-Field Propagator
+---------------------
+
+At a finite ``data_options.free_space_propagation_distance_m``, select the
+free-space propagator through
+``reconstructor_options.forward_model_options.near_field_propagator``:
+
+- ``api.NearFieldPropagators.ANGULAR_SPECTRUM`` keeps the pixel size between the
+  sample and detector planes.
+- ``api.NearFieldPropagators.FRESNEL_TRANSFORM`` gives the detector plane a pitch
+  of ``lambda * abs(z) / (N * dx)`` for a wave grid of ``N`` pixels of size ``dx``.
+- ``api.NearFieldPropagators.UNSELECTED`` (default) must be kept for far-field data.
+  In the near field it selects one of the two automatically, with a deprecation
+  warning that names the selection and the detector pitch it implies.
+
+The forward model logs the implied detector pitch at the DEBUG level and warns when
+the selected propagator is undersampled. See :doc:`initialization_recommendations`
+for choosing the pixel size and the wave-grid size.
+
+
 Object Shift Operators
 ----------------------
 
