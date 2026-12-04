@@ -321,7 +321,7 @@ class LSQMLReconstructor(AnalyticalIterativePtychographyReconstructor):
     def _get_detector_model_step_size(self, y_pred, y_true, indices, gradient, eps=1e-5):
         """Approximate the reciprocal-space likelihood search with two fixed-point passes.
 
-        For the linear detector operator A (crop, blur, gain), precompute
+        For the linear detector operator A (binning, crop, blur, gain), precompute
         s = A Re(sum(conj(psi) * g)) and t = A sum(|g|^2). The trial prediction
         is exactly y(alpha) = y_pred - 2*alpha*s + alpha^2*t, with the detector
         offset already included in y_pred. All detector arrays use unshifted
@@ -378,7 +378,9 @@ class LSQMLReconstructor(AnalyticalIterativePtychographyReconstructor):
 
         Response maps or blur use two fixed-point passes on the detector
         intensity polynomial along the supplied gradient. The original steps are
-        retained for an ideal detector, optionally cropped. Object/probe steps
+        retained for an ideal detector, optionally binned or cropped. They stay
+        exact under binning because the gradient scales every wave pixel of a
+        detector pixel's block by that pixel's factor. Object/probe steps
         fitting the updated wavefield are solved by calculate_optimal_step_sizes.
         """
         model = self.forward_model
@@ -1762,20 +1764,23 @@ class LSQMLReconstructor(AnalyticalIterativePtychographyReconstructor):
     def run_pre_run_hooks(self) -> None:
         self.prepare_data()
 
-    def run_pre_epoch_hooks(self) -> None:
-        super().run_pre_epoch_hooks()
+    def run_builtin_pre_epoch_hooks(self) -> None:
+        super().run_builtin_pre_epoch_hooks()
         self.accumulated_fourier_error = 0.0
         self.indices = []
 
     @timer()
-    def run_post_epoch_hooks(self) -> None:
+    def run_builtin_post_epoch_hooks(self) -> None:
+        self._apply_epoch_parameter_updates()
+        super().run_builtin_post_epoch_hooks()
+
+    def _apply_epoch_parameter_updates(self) -> None:
+        """Finish the LSQML updates before applying shared epoch constraints."""
         if self.current_epoch > 0 or (not self.options.rescale_probe_intensity_in_first_epoch):
             if (
                 self.parameter_group.object.optimization_enabled(self.current_epoch)
                 and self.options.batching_mode == enums.BatchingModes.COMPACT
             ):
-                # Take the 10-th percentile of the object step sizes across all minibatches for
-                # each slice to use as the step size for updating the object.
                 alpha_object_all_slices = self._calculate_final_object_update_step_size()
                 delta_o_hat_full = self._precondition_accumulated_object_update_direction()
                 if self.parameter_group.object.uses_optimizer_closure:
@@ -1799,7 +1804,6 @@ class LSQMLReconstructor(AnalyticalIterativePtychographyReconstructor):
         else:
             # In epoch 0, only correct probe intensity.
             self._apply_probe_intensity_scaling_correction()
-        return super().run_post_epoch_hooks()
 
     @timer()
     def run_minibatch(self, input_data, y_true, *args, **kwargs) -> None:
@@ -1818,16 +1822,9 @@ class LSQMLReconstructor(AnalyticalIterativePtychographyReconstructor):
 
 
 class MultiprocessLSQMLReconstructor(LSQMLReconstructor, MultiprocessMixin):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.chunk_sizes_all_ranks = None
-
     def run_minibatch(self, input_data, y_true, *args, **kwargs) -> None:
-        indices = input_data[0]
-        full_indices = indices.clone()
-        indices, self.chunk_sizes_all_ranks = self.get_chunk_of_current_rank(
-            full_indices, return_chunk_sizes=True
-        )
+        full_indices = input_data[0]
+        indices = self.get_chunk_of_current_rank(full_indices)
         if len(indices) == 0:
             raise ValueError(
                 "A rank didn't get any data in this minibatch. This happens when "
@@ -1835,7 +1832,7 @@ class MultiprocessLSQMLReconstructor(LSQMLReconstructor, MultiprocessMixin):
                 "than the number of ranks. Adjust your batch size or number of ranks "
                 "to avoid this error."
             )
-        self.indices.append(indices)
+        self.indices.append(full_indices)
         input_data[0] = indices
         
         y_true = self.get_chunk_of_current_rank(y_true)
@@ -1853,9 +1850,7 @@ class MultiprocessLSQMLReconstructor(LSQMLReconstructor, MultiprocessMixin):
                 self.reconstructor_buffers.synchronize(["accumulated_true_intensity", "accumulated_pred_intensity"])
         else:
             self.compute_reconstruction_parameter_updates(y_pred, y_true, indices)
-            self.reconstructor_buffers.synchronize(
-                ["alpha_object_all_pos_all_slices", "alpha_probe_all_pos"], indices=full_indices
-            )
+            self._synchronize_minibatch_step_sizes(full_indices, indices)
             # Sync gradients.
             self.parameter_group.synchronize_optimizable_parameter_gradients(
                 op=dist.ReduceOp.AVG,
@@ -1868,10 +1863,23 @@ class MultiprocessLSQMLReconstructor(LSQMLReconstructor, MultiprocessMixin):
                     names_to_include=["object"]
                 )
             
-            self.apply_reconstruction_parameter_updates(indices)
+            self.apply_reconstruction_parameter_updates(full_indices)
 
         self.update_batch_loss(y_pred, y_true)
         self.loss_tracker.synchronize_accumulated_losses()
+
+    def _synchronize_minibatch_step_sizes(self, full_indices, indices) -> None:
+        """Assemble per-position step sizes in the shared minibatch order."""
+        object_steps = self.reconstructor_buffers.alpha_object_all_pos_all_slices
+        probe_steps = self.reconstructor_buffers.alpha_probe_all_pos
+        step_sizes = object_steps.new_zeros((len(full_indices), object_steps.shape[1] + 1))
+        # Each rank supplies only its own rows, so the sum retains one value per position.
+        local_steps = self.get_chunk_of_current_rank(step_sizes)
+        local_steps[:, :-1] = object_steps[indices]
+        local_steps[:, -1] = probe_steps[indices]
+        dist.all_reduce(step_sizes)
+        object_steps[full_indices] = step_sizes[:, :-1]
+        probe_steps[full_indices] = step_sizes[:, -1]
 
     def _combine_object_patch_update_directions(
         self, delta_o_patches, positions, onto_accumulated=False, slice_index=0
@@ -1961,42 +1969,22 @@ class MultiprocessLSQMLReconstructor(LSQMLReconstructor, MultiprocessMixin):
         delta_p_hat = delta_p_hat / bsize_all_ranks
         return delta_p_hat
 
-    def apply_reconstruction_parameter_updates(self, indices: torch.Tensor):
-        """Perform updates for reconstruction parameters using the
-        update vectors stored in the `grad` attribute of the corresponding
-        `ReconstructionParameter` objects.
-
-        This method overrides the parent method to synchronize buffer across ranks.
-
-        Parameters
-        ----------
-        indices : torch.Tensor
-            The indices of the diffraction patterns processed in the current batch.
-        """
-        tensor_list = [
-            torch.zeros(
-                self.chunk_sizes_all_ranks[r],
-                dtype=indices.dtype,
-                device=torch.get_default_device(),
-            )
-            for r in range(self.n_ranks)
-        ]
-        dist.all_gather(tensor_list, indices.to(torch.get_default_device()))
-        indices_all_ranks = torch.cat(tensor_list)
-        super().apply_reconstruction_parameter_updates(indices_all_ranks)
-
-    def run_post_epoch_hooks(self) -> None:
-        if self.current_epoch == 0 and self.options.rescale_probe_intensity_in_first_epoch:
-            super().run_post_epoch_hooks()
-            return
-        
-        # Sync accumulated object gradients if batching mode is compact.
-        if self.options.batching_mode == enums.BatchingModes.COMPACT:
+    def _apply_epoch_parameter_updates(self) -> None:
+        rescaling_probe = self.current_epoch == 0 and self.options.rescale_probe_intensity_in_first_epoch
+        if not rescaling_probe and self.options.batching_mode == enums.BatchingModes.COMPACT:
             self.parameter_group.synchronize_optimizable_parameter_gradients(
                 op=dist.ReduceOp.SUM,
                 names_to_include=["object"]
             )
-        super().run_post_epoch_hooks()
-        self.parameter_group.synchronize_optimizable_parameter_data(
-            source_rank=0, 
-        )
+        super()._apply_epoch_parameter_updates()
+        self.parameter_group.synchronize_optimizable_parameter_data(source_rank=0)
+
+    def update_detector_response(self) -> None:
+        if self.parameter_group.detector_response.optimization_enabled(self.current_epoch):
+            # Each rank fits a subset of measurements against the same constrained reconstruction.
+            self.parameter_group.synchronize_optimizable_parameter_data(source_rank=0)
+            super().update_detector_response()
+
+    def run_builtin_post_epoch_hooks(self) -> None:
+        super().run_builtin_post_epoch_hooks()
+        self.parameter_group.synchronize_optimizable_parameter_data(source_rank=0)

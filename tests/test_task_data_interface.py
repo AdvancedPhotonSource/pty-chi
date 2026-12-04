@@ -134,3 +134,109 @@ def test_lightweight_reconstruction_uses_task_kwargs():
     task.run()
 
     assert task.reconstructor.current_epoch == 1
+
+
+@pytest.mark.parametrize("options_class", [api.EPIEOptions, api.AutodiffPtychographyOptions])
+def test_custom_epoch_hooks_run_in_order_and_edit_live_parameters(
+    options_class, monkeypatch, numerical_cpu
+):
+    options = options_class()
+    options.reconstructor_options.default_device = api.Devices.CPU
+    options.reconstructor_options.batch_size = 2
+    options.object_options.step_size = 0.1
+    options.probe_options.optimizable = False
+    options.probe_position_options.optimizable = False
+    task = PtychographyTask(options, **_task_data())
+    reconstructor = task.reconstructor
+    events = []
+
+    def record_method(name):
+        method = getattr(reconstructor, name)
+
+        def record(*args, **kwargs):
+            epoch = reconstructor.current_epoch
+            events.append((name, epoch))
+            if name == "run_minibatch":
+                torch.testing.assert_close(task.object.data, torch.full_like(task.object.data, epoch + 2))
+            return method(*args, **kwargs)
+
+        monkeypatch.setattr(reconstructor, name, record)
+
+    for name in (
+        "run_pre_run_hooks",
+        "run_builtin_pre_epoch_hooks",
+        "run_minibatch",
+        "run_builtin_post_epoch_hooks",
+        "step_all_step_size_schedulers",
+    ):
+        record_method(name)
+
+    def set_object(epoch, parameters):
+        assert not torch.is_grad_enabled()
+        assert parameters is reconstructor.parameter_group
+        events.append(("set_object", epoch))
+        parameters.object.set_data(torch.full_like(parameters.object.data, epoch + 2))
+
+    def check_object(epoch, parameters):
+        events.append(("check_object", epoch))
+        torch.testing.assert_close(parameters.object.data, torch.full_like(parameters.object.data, epoch + 2))
+
+    def set_positions(epoch, parameters):
+        assert not torch.is_grad_enabled()
+        events.append(("set_positions", epoch))
+        positions = parameters.probe_positions
+        positions.set_data(positions.data + 0.125)
+
+    def record_post_hook(epoch, parameters):
+        events.append(("record_post_hook", epoch))
+
+    reconstructor.register_pre_epoch_hook(set_object)
+    reconstructor.register_pre_epoch_hook(check_object)
+    reconstructor.register_post_epoch_hook(set_positions)
+    reconstructor.register_post_epoch_hook(record_post_hook)
+
+    initial_positions = task.get_data("probe_positions").clone()
+    for epoch in range(2):
+        task.run(n_epochs=1)
+        torch.testing.assert_close(task.get_data("probe_positions"), initial_positions + 0.125 * (epoch + 1))
+
+    epoch_events = (
+        "set_object", "check_object", "run_builtin_pre_epoch_hooks", "run_minibatch",
+        "run_builtin_post_epoch_hooks", "set_positions", "record_post_hook", "step_all_step_size_schedulers",
+    )
+    assert events == [("run_pre_run_hooks", 0)] + [
+        (name, epoch) for epoch in range(2) for name in epoch_events
+    ]
+
+
+def test_custom_epoch_hook_registration_and_failure():
+    task = PtychographyTask(_options(), **_task_data())
+    reconstructor = task.reconstructor
+
+    for register in (reconstructor.register_pre_epoch_hook, reconstructor.register_post_epoch_hook):
+        with pytest.raises(TypeError, match="callable"):
+            register(None)
+
+    def fail(epoch, parameters):
+        raise RuntimeError("hook failed")
+
+    reconstructor.register_pre_epoch_hook(fail)
+    with pytest.raises(RuntimeError, match="hook failed"):
+        task.run()
+    assert reconstructor.current_epoch == 0
+
+
+def test_post_epoch_hooks_clear_optimizer_closures_on_failure(monkeypatch, numerical_cpu):
+    task = PtychographyTask(_options(), **_task_data())
+    reconstructor = task.reconstructor
+
+    def fail():
+        task.object._automatic_optimizer_closure = lambda: None
+        raise RuntimeError("built-in epoch hook failed")
+
+    monkeypatch.setattr(reconstructor, "run_builtin_post_epoch_hooks", fail)
+    reconstructor.register_post_epoch_hook(lambda epoch, parameters: pytest.fail("callback ran"))
+
+    with pytest.raises(RuntimeError, match="built-in epoch hook failed"):
+        reconstructor.run_post_epoch_hooks()
+    assert task.object._automatic_optimizer_closure is None

@@ -107,6 +107,29 @@ class OPRModeWeights(dsbase.ReconstructParameter):
         super().step_optimizer(*args, **kwargs)
         self.apply_primary_mode_weight_floor()
 
+    @torch.no_grad()
+    def normalize_intensity_variation(self, probe: "Probe"):
+        """
+        Normalize the primary (0th) OPR mode weights to a mean of 1, moving the mean
+        into the primary OPR mode of the first incoherent mode so that the unique
+        probes are unchanged.
+        """
+        if not probe.has_multiple_opr_modes:
+            return
+        weights = self.data
+        mean_weight = weights[:, 0].mean()
+        if not (torch.isfinite(mean_weight) and mean_weight > 0):
+            logger.warning(
+                "Intensity variation normalization skipped because the mean primary "
+                "OPR mode weight is {}.".format(mean_weight.item())
+            )
+            return
+        weights[:, 0] = weights[:, 0] / mean_weight
+        self.set_data(weights)
+        probe.set_data(
+            probe.get_mode_and_opr_mode(mode=0, opr_mode=0) * mean_weight, slicer=(0, 0)
+        )
+
     def process_optimizer_gradients(self) -> None:
         if self.tensor.grad is None:
             return
@@ -287,10 +310,16 @@ class OPRModeWeights(dsbase.ReconstructParameter):
             eigenmode_update = torch.mean(
                 residue_update * torch.mean(proj, dim=(-2, -1), keepdim=True), dim=0
             )
-            eigenmode_i = eigenmode_i + relax_u * eigenmode_update / (
-                pmath.mnorm(eigenmode_update.view(-1))
+            update_norm = pmath.mnorm(eigenmode_update.view(-1))
+            eps = torch.finfo(update_norm.dtype).eps
+            updated_eigenmode = eigenmode_i + relax_u * eigenmode_update / update_norm.clamp_min(eps)
+            updated_norm = pmath.mnorm(updated_eigenmode.view(-1))
+            # Retain the previous mode for a zero update or near-total cancellation.
+            eigenmode_i = torch.where(
+                (update_norm > 0) & (updated_norm >= eps),
+                updated_eigenmode / updated_norm.clamp_min(eps),
+                eigenmode_i,
             )
-            eigenmode_i = eigenmode_i / pmath.mnorm(eigenmode_i.view(-1))
 
         if update_weights:
             # Update weights using Eq. 23a.
