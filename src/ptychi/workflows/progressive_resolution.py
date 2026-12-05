@@ -1,17 +1,27 @@
 # Copyright © 2025 UChicago Argonne, LLC All right reserved
 # Full license accessible at https://github.com//AdvancedPhotonSource/pty-chi/blob/main/LICENSE
 
+import logging
 import math
-from typing import Literal
+from functools import cached_property
+from typing import Literal, Optional
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor
 
 import ptychi.image_proc as image_proc
+from ptychi.api.enums import NearFieldPropagators
 from ptychi.api.options.workflow import ProgressiveResolutionWorkflowOptions
 from ptychi.api.task import PtychographyTask
+from ptychi.forward_models import (
+    get_implicit_near_field_propagator_warning,
+    resolve_near_field_propagator,
+)
+from ptychi.propagate import FresnelTransformPropagator, WavefieldPropagatorParameters
 from ptychi.workflows.base import BaseWorkflow
+
+logger = logging.getLogger(__name__)
 
 
 class ProgressiveResolutionWorkflow(BaseWorkflow):
@@ -29,6 +39,7 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
 
         self._validate_spatial_shapes()
         self._validate_simulated_intensity_binning()
+        self._check_fresnel_transform_sampling()
         self._completed = False
         for i_level in range(self.workflow_options.num_resolution_levels):
             factor = self._get_downsampling_factor(i_level)
@@ -44,6 +55,9 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
                 level_options.probe_options.pixel_size_m = (
                     self.task_options.probe_options.pixel_size_m * factor
                 )
+            if self._near_field_propagator is not None:
+                forward_model_options = level_options.reconstructor_options.forward_model_options
+                forward_model_options.near_field_propagator = self._near_field_propagator
 
             task = PtychographyTask(
                 level_options,
@@ -126,16 +140,102 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
                     f"probe bins to {binned_shape}, smaller than the diffraction patterns."
                 )
 
+    @cached_property
+    def _near_field_propagator(self) -> Optional[NearFieldPropagators]:
+        """The near-field propagator of every level, or None for far-field data.
+
+        UNSELECTED is resolved once with the full-resolution geometry, so the deprecated
+        automatic selection cannot switch propagators between levels.
+        """
+        if not math.isfinite(self.task_options.data_options.free_space_propagation_distance_m):
+            return None
+        forward_model_options = self.task_options.reconstructor_options.forward_model_options
+        selected = forward_model_options.near_field_propagator
+        parameters = self._get_propagator_parameters(factor=1)
+        propagator = resolve_near_field_propagator(parameters, selected)
+        if selected == NearFieldPropagators.UNSELECTED:
+            logger.warning(
+                get_implicit_near_field_propagator_warning(
+                    parameters, propagator, forward_model_options.simulated_intensity_binning_factor
+                )
+            )
+        return propagator
+
+    def _get_propagator_parameters(self, factor: int) -> WavefieldPropagatorParameters:
+        """Near-field propagator parameters at the level with the given downsampling factor,
+        computed as the forward model will from the level's probe shape and pixel size."""
+        options = self.task_options
+        pixel_size_m = options.probe_options.pixel_size_m
+        if pixel_size_m is None:
+            pixel_size_m = options.object_options.pixel_size_m
+        aspect_ratio = options.probe_options.pixel_size_aspect_ratio
+        if aspect_ratio is None:
+            aspect_ratio = options.object_options.pixel_size_aspect_ratio
+        height_px, width_px = self._target_spatial_shape(self.probe_data, factor)
+        return WavefieldPropagatorParameters.create_simple(
+            wavelength_m=options.data_options.wavelength_m,
+            width_px=width_px,
+            height_px=height_px,
+            pixel_width_m=pixel_size_m * factor,
+            pixel_height_m=pixel_size_m * factor / aspect_ratio,
+            propagation_distance_m=options.data_options.free_space_propagation_distance_m,
+        )
+
+    def _check_fresnel_transform_sampling(self) -> None:
+        """Warn once, before any level runs, about undersampled Fresnel-transform levels.
+
+        A Fresnel-transform level crops the detector, which keeps the detector pitch and the
+        real-space window, so its pixel size grows with the downsampling factor f and its
+        sampling number ``N * q**2 / (wavelength * abs(z))`` shrinks by f. The level is
+        sampled only while f is at most the full-resolution sampling number, which is the
+        simulated detector pitch divided by the pixel size; levels are rounded to whole
+        pixels, so this holds exactly when the probe shape is divisible by f. The forward
+        model reports the full-resolution level itself.
+        """
+        if self._near_field_propagator != NearFieldPropagators.FRESNEL_TRANSFORM:
+            return
+        coarse_factors = [
+            self._get_downsampling_factor(i_level)
+            for i_level in range(self.workflow_options.num_resolution_levels - 1)
+        ]
+        undersampled = [
+            factor for factor in coarse_factors
+            if FresnelTransformPropagator.get_undersampled_axes(
+                self._get_propagator_parameters(factor)
+            )
+        ]
+        if not undersampled:
+            return
+        sampling_number = min(
+            FresnelTransformPropagator.get_sampling_numbers(self._get_propagator_parameters(1))
+        )
+        logger.warning(
+            "The FRESNEL_TRANSFORM levels with downsampling factors "
+            f"{', '.join(str(factor) for factor in undersampled)} are undersampled. Each level "
+            "crops the detector, which keeps the simulated detector pitch q and divides the "
+            "sampling number S = N * q**2 / (wavelength * abs(distance)) by the factor f, and S "
+            f"is {sampling_number:.3g} at full resolution. At those levels, exit-wave content "
+            "farther than N * q / (2 * f) from the center wraps around. Use fewer levels, or a "
+            "larger wave grid with a smaller pixel size (see "
+            "`ptychi.utils.get_suggested_wave_grid_size`)."
+        )
+
     def _get_downsampling_factor(self, i_level: int) -> int:
         return 2 ** (self.workflow_options.num_resolution_levels - 1 - i_level)
 
     def _build_level_data(self, i_level: int, factor: int) -> dict[str, Tensor | None]:
         object_target = self._target_spatial_shape(self.object_data, factor)
         probe_target = self._target_spatial_shape(self.probe_data, factor)
+        probe_offset = self._get_fresnel_transform_offset(factor)
+        object_offset = self._get_object_offset_px(factor)
         if i_level == 0:
             return {
-                "object_data": self._resize_spatial_data(self.object_data, object_target),
-                "probe_data": self._resize_spatial_data(self.probe_data, probe_target),
+                "object_data": self._resize_spatial_data(
+                    self.object_data, object_target, output_offset=object_offset
+                ),
+                "probe_data": self._resize_spatial_data(
+                    self.probe_data, probe_target, output_offset=probe_offset
+                ),
                 "probe_position_x_px": self.probe_position_x_px / factor,
                 "probe_position_y_px": self.probe_position_y_px / factor,
                 "opr_mode_weights_data": (
@@ -151,10 +251,16 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
         position_scale = previous_factor / factor
         return {
             "object_data": self._resize_spatial_data(
-                self._get_task_tensor(previous_task, "object"), object_target
+                self._get_task_tensor(previous_task, "object"),
+                object_target,
+                input_offset=self._get_object_offset_px(previous_factor),
+                output_offset=object_offset,
             ),
             "probe_data": self._resize_spatial_data(
-                self._get_task_tensor(previous_task, "probe"), probe_target
+                self._get_task_tensor(previous_task, "probe"),
+                probe_target,
+                input_offset=self._get_fresnel_transform_offset(previous_factor),
+                output_offset=probe_offset,
             ),
             "probe_position_x_px": previous_positions[:, 1] * position_scale,
             "probe_position_y_px": previous_positions[:, 0] * position_scale,
@@ -181,8 +287,64 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
             max(1, math.floor(width / factor + 0.5)),
         )
 
+    def _get_fresnel_transform_offset(self, factor: int) -> tuple[float, float]:
+        """Shift of a Fresnel-transform level's probe, in its pixels (y, x), that keeps the
+        level registered with its cropped patterns.
+
+        The Fresnel transform maps wave-grid pixel ``N // 2`` to the detector center, half a
+        pixel from the grid center that resizing preserves when ``N`` is even. In meters
+        that half pixel grows with the pixel size, so at a coarse level the detector center
+        would see a different point than at full resolution. Shifting the probe and the
+        object (:meth:`_get_object_offset_px`) by this amount restores the full-resolution
+        registration; the next level undoes it when it resizes them. The positions are
+        unchanged, since a sub-pixel position change can move the probe rather than the
+        object. Zero for other propagators, whose patterns are resized like the probe, and
+        at full resolution.
+        """
+        if factor == 1 or self._near_field_propagator != NearFieldPropagators.FRESNEL_TRANSFORM:
+            return 0.0, 0.0
+        level_shape = self._target_spatial_shape(self.probe_data, factor)
+        full_shape = self.probe_data.shape[-2:]
+        return tuple(
+            (n_level // 2 - (n_level - 1) / 2) - (n_full // 2 - (n_full - 1) / 2) / factor
+            for n_level, n_full in zip(level_shape, full_shape)
+        )
+
+    def _get_object_offset_px(self, factor: int) -> tuple[float, float]:
+        """The probe offset of :meth:`_get_fresnel_transform_offset` in object pixels (y, x)."""
+        offset_y, offset_x = self._get_fresnel_transform_offset(factor)
+        if offset_y == 0 and offset_x == 0:
+            return 0.0, 0.0
+        options = self.task_options
+        object_width = options.object_options.pixel_size_m
+        object_height = object_width / options.object_options.pixel_size_aspect_ratio
+        probe_width = options.probe_options.pixel_size_m
+        if probe_width is None:
+            probe_width = object_width
+        probe_aspect_ratio = options.probe_options.pixel_size_aspect_ratio
+        if probe_aspect_ratio is None:
+            probe_aspect_ratio = options.object_options.pixel_size_aspect_ratio
+        probe_height = probe_width / probe_aspect_ratio
+        return offset_y * probe_height / object_height, offset_x * probe_width / object_width
+
     @staticmethod
-    def _resize_spatial_data(data: Tensor, size: tuple[int, int]) -> Tensor:
+    def _resize_spatial_data(
+        data: Tensor,
+        size: tuple[int, int],
+        input_offset: tuple[float, float] = (0.0, 0.0),
+        output_offset: tuple[float, float] = (0.0, 0.0),
+    ) -> Tensor:
+        """Resize the last two dimensions with bilinear interpolation.
+
+        Without offsets, the array extents are aligned (``align_corners=False``). Offsets in
+        input and output pixels shift that alignment: output pixel ``i`` samples the input
+        at ``(i - output_offset + 0.5) * n_in / n_out - 0.5 + input_offset``, clamped to
+        the edges.
+        """
+        if any(input_offset) or any(output_offset):
+            return ProgressiveResolutionWorkflow._resample_spatial_data(
+                data, size, input_offset, output_offset
+            )
         if tuple(data.shape[-2:]) == size:
             return data.detach().cpu().clone()
 
@@ -202,6 +364,41 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
             )
         return resized.reshape(*leading_shape, *size)
 
+    @staticmethod
+    def _resample_spatial_data(
+        data: Tensor,
+        size: tuple[int, int],
+        input_offset: tuple[float, float],
+        output_offset: tuple[float, float],
+    ) -> Tensor:
+        """:meth:`_resize_spatial_data` with offsets, through ``grid_sample``."""
+        leading_shape = data.shape[:-2]
+        flattened = data.detach().cpu().reshape(-1, 1, *data.shape[-2:])
+        if not flattened.is_complex() and not flattened.is_floating_point():
+            flattened = flattened.to(torch.get_default_dtype())
+        # Normalized grid_sample coordinates (align_corners=False), listed as (y, x).
+        coordinates = []
+        for n_in, n_out, offset_in, offset_out in zip(
+            data.shape[-2:], size, input_offset, output_offset
+        ):
+            index = torch.arange(n_out, dtype=torch.float64, device=flattened.device)
+            source = (index - offset_out + 0.5) * (n_in / n_out) - 0.5 + offset_in
+            coordinates.append((2 * source + 1) / n_in - 1)
+        grid_y, grid_x = torch.meshgrid(*coordinates, indexing="ij")
+        grid = torch.stack([grid_x, grid_y], dim=-1)[None].expand(flattened.shape[0], -1, -1, -1)
+
+        def sample(real: Tensor) -> Tensor:
+            return F.grid_sample(
+                real, grid.to(real.dtype), mode="bilinear", padding_mode="border",
+                align_corners=False,
+            )
+
+        if flattened.is_complex():
+            resized = sample(flattened.real) + 1j * sample(flattened.imag)
+        else:
+            resized = sample(flattened)
+        return resized.reshape(*leading_shape, *size)
+
     def _crop_reciprocal_data(self, data: Tensor, factor: int) -> Tensor:
         target_size = self._target_spatial_shape(data, factor)
         if not self.task_options.data_options.fft_shift:
@@ -212,13 +409,30 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
             data = image_proc.central_crop(data, target_size)
         return data.clone()
 
+    def _crop_detector_data(self, data: Tensor, factor: int) -> Tensor:
+        """Crop near-field data about the detector center, for Fresnel-transform levels.
+
+        Like the far-field Fourier transform, the Fresnel transform ties the detector pitch
+        to the real-space window, so a coarse level keeps the pitch and crops the detector.
+        The crop matches the forward model's near-field detector crop:
+        ``image_proc.central_crop`` in the order the dataset stores the data.
+        """
+        target_size = self._target_spatial_shape(data, factor)
+        if not self.task_options.data_options.fft_shift:
+            return image_proc.central_crop(data, target_size).clone()
+        # The dataset FFT-shifts the supplied data, so crop in that order and shift back.
+        data = image_proc.central_crop(torch.fft.fftshift(data, dim=(-2, -1)), target_size)
+        return torch.fft.ifftshift(data, dim=(-2, -1)).clone()
+
     def _build_level_diffraction_data(self, factor: int) -> Tensor:
-        if math.isfinite(
+        if not math.isfinite(
             self.task_options.data_options.free_space_propagation_distance_m
         ):
-            target_size = self._target_spatial_shape(self.diffraction_data, factor)
-            return self._resize_spatial_data(self.diffraction_data, target_size)
-        return self._crop_reciprocal_data(self.diffraction_data, factor)
+            return self._crop_reciprocal_data(self.diffraction_data, factor)
+        if self._near_field_propagator == NearFieldPropagators.FRESNEL_TRANSFORM:
+            return self._crop_detector_data(self.diffraction_data, factor)
+        target_size = self._target_spatial_shape(self.diffraction_data, factor)
+        return self._resize_spatial_data(self.diffraction_data, target_size)
 
     def _build_level_valid_pixel_mask(self, factor: int) -> Tensor | None:
         if self.valid_pixel_mask is None:
@@ -227,6 +441,8 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
             self.task_options.data_options.free_space_propagation_distance_m
         ):
             return self._crop_reciprocal_data(self.valid_pixel_mask, factor)
+        if self._near_field_propagator == NearFieldPropagators.FRESNEL_TRANSFORM:
+            return self._crop_detector_data(self.valid_pixel_mask, factor)
 
         target_size = self._target_spatial_shape(self.valid_pixel_mask, factor)
         if tuple(self.valid_pixel_mask.shape[-2:]) == target_size:

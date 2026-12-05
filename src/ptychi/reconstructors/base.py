@@ -813,6 +813,7 @@ class AnalyticalIterativePtychographyReconstructor(
             simulated_intensity_binning_factor=(
                 self.options.forward_model_options.simulated_intensity_binning_factor
             ),
+            near_field_propagator=self.options.forward_model_options.near_field_propagator,
         )
 
     def build_loss_tracker(self):

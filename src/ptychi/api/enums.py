@@ -119,6 +119,12 @@ class ShiftOperators(StrEnum):
     FULL_OBJECT = auto()
 
 
+class NearFieldPropagators(StrEnum):
+    UNSELECTED = auto()
+    ANGULAR_SPECTRUM = auto()
+    FRESNEL_TRANSFORM = auto()
+
+
 class OPRWeightSmoothingMethods(StrEnum):
     MEDIAN = auto()
     POLYNOMIAL = auto()

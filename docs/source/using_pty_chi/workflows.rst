@@ -134,12 +134,28 @@ Far-field and near-field data
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The workflow chooses how to reduce measured data from
-``task_options.data_options.free_space_propagation_distance_m``:
+``task_options.data_options.free_space_propagation_distance_m`` and, at a finite
+distance, the near-field propagator:
 
 * An infinite distance selects far-field ptychography. Diffraction patterns
   are reduced by cropping the low-frequency region in reciprocal space.
-* A finite distance selects near-field ptychography. Measured intensity is
-  real-space data, so it is resized in the same way as the object and probe.
+* With angular-spectrum propagation, the simulated detector pitch is the pixel
+  size, so the measured intensity is resized in the same way as the object and
+  probe.
+* With the Fresnel transform, the detector pitch is tied to the real-space window,
+  as in the far field, so the measured intensity is cropped about the detector
+  center and keeps its pitch. At each coarse level the object and probe are shifted
+  by a fraction of a pixel, so that the detector center sees the same point as at
+  full resolution, and the next level undoes the shift. Cropping divides the
+  sampling number ``S = N * q ** 2 / (lambda * abs(z))``, with ``q`` the simulated
+  detector pitch, by the downsampling factor, so a coarse level is correctly
+  sampled only while the factor is at most ``S`` at full resolution. Before the
+  first level, the workflow warns about levels beyond that.
+
+Every level uses the propagator set in
+``task_options.reconstructor_options.forward_model_options.near_field_propagator``.
+If it is UNSELECTED (deprecated), the workflow resolves it once with the
+full-resolution geometry and uses the result at every level.
 
 For far-field data, set ``task_options.data_options.fft_shift`` according to
 the layout of the supplied diffraction patterns. Set it to ``True`` when the
@@ -150,8 +166,8 @@ For near-field data, this option should normally be ``False`` because the
 measured intensity is already in real space.
 
 When a validity mask is provided, the workflow crops it together with
-far-field diffraction data. For near-field data it uses nearest-neighbor
-resizing so that the mask remains boolean.
+far-field and Fresnel-transform data. With angular-spectrum propagation it uses
+nearest-neighbor resizing so that the mask remains boolean.
 
 
 Accessing results from each level
