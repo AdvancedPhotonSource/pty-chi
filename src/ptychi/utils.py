@@ -44,7 +44,8 @@ def get_suggested_wave_grid_size(
     axis is ``q = p / U`` for the detector pitch ``p``. On a wave grid of ``N`` pixels,
     angular spectrum gives that pitch with the pixel size ``q``, and the Fresnel transform
     with ``wavelength * abs(z) / (N * q)``. Substituting either into its sampling condition
-    gives the same bound, ``N >= wavelength * abs(z) / q**2``. The returned size is, along
+    gives the same bound, ``N >= wavelength * abs(z) / q**2``: a sampling number
+    ``S = N * q**2 / (wavelength * abs(z))`` of at least 1. The returned size is, along
     each axis, the smallest multiple of U that meets this bound and bins onto at least the
     detector size. The bound allows the relative tolerance
     :data:`ptychi.propagate.PROPAGATOR_SAMPLING_RTOL` of the forward model's sampling check,

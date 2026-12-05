@@ -102,13 +102,18 @@ def test_explicit_choice_logs_the_pitch_and_warns_when_undersampled(caplog):
     assert "FRESNEL_TRANSFORM on a 32 x 32 wave grid" in caplog.text
     assert "implies a detector pitch of 1e-06 m" in caplog.text
     assert "FRESNEL_TRANSFORM is undersampled on the 32 x 32 wave grid" in caplog.text
-    assert "1.6 (y), 1.6 (x)" in caplog.text
+    # S = 32 * (0.5 um)**2 / (lambda z) = 1.25 / FACTOR.
+    assert "simulated detector pitch q = 5e-07 m, is 0.625 but must be at least 1" in (
+        caplog.text
+    )
+    assert "farther than N * q / 2 from the center wraps around" in caplog.text
 
     # get_suggested_wave_grid_size gives 52 here; angular spectrum is sampled on it.
     caplog.clear()
     with caplog.at_level(logging.DEBUG, logger="ptychi.forward_models"):
         make_task(ANGULAR_SPECTRUM_PIXEL_M, 52, PROPAGATORS.ANGULAR_SPECTRUM)
     assert "implies a detector pitch of 1e-06 m" in caplog.text
+    assert "simulated detector pitch q = 5e-07 m, is 1.016." in caplog.text
     assert "undersampled" not in caplog.text
 
 

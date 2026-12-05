@@ -114,8 +114,11 @@ free-space propagator through
   In the near field it selects one of the two automatically, with a deprecation
   warning that names the selection and the detector pitch it implies.
 
-The forward model logs the implied detector pitch at the DEBUG level and warns when
-the selected propagator is undersampled. See :doc:`initialization_recommendations`
+For a new setup, the angular spectrum suits illumination that fills the detector, and
+the Fresnel transform a probe that is compact relative to the detector. The forward
+model logs the implied detector pitch and the sampling number
+``S = N * q ** 2 / (lambda * abs(z))``, with ``q`` the simulated detector pitch, at the
+DEBUG level, and warns when ``S`` is below 1. See :doc:`initialization_recommendations`
 for choosing the pixel size and the wave-grid size.
 
 

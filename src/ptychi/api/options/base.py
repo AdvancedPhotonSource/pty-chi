@@ -1322,16 +1322,19 @@ class ForwardModelOptions(Options):
 
     - ANGULAR_SPECTRUM keeps the pixel size between planes, so after binning it implies
       a detector pitch of ``U * dx``. Choose it when the pixel size is the detector pitch
-      divided by U. It is correctly sampled when ``N * dx**2 >= wavelength * abs(z)``.
+      divided by U.
     - FRESNEL_TRANSFORM implies a detector pitch of ``U * wavelength * abs(z) / (N * dx)``
       after binning. Choose it when the pixel size is
-      ``U * wavelength * abs(z) / (N * detector pitch)``. It is correctly sampled when
-      ``N * dx**2 <= wavelength * abs(z)``.
+      ``U * wavelength * abs(z) / (N * detector pitch)``.
 
-    The forward model logs the implied detector pitch at the DEBUG level and warns when
-    the selected propagator is undersampled along either axis.
-    :func:`ptychi.utils.get_suggested_wave_grid_size` gives the smallest wave grid that
-    samples both at a given detector pitch.
+    For a new setup, angular spectrum suits illumination that fills the detector, and the
+    Fresnel transform a probe that is compact relative to the detector. Both are correctly
+    sampled when the sampling number ``S = N * q**2 / (wavelength * abs(z))`` is at least
+    1, where ``q`` is the simulated detector pitch (the implied detector pitch divided by
+    U). The forward model logs the implied detector pitch and S at the DEBUG level and
+    warns when S is below 1 along either axis.
+    :func:`ptychi.utils.get_suggested_wave_grid_size` gives the smallest wave grid with
+    S of at least 1 at a given detector pitch.
 
     UNSELECTED in the near field is deprecated: it selects the Fresnel transform when
     ``N * dx**2 < wavelength * abs(z)`` along either axis and the angular spectrum

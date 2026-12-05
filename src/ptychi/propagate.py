@@ -149,7 +149,8 @@ class WavefieldPropagatorParameters:
         while the ratio is at most 1, which keeps its input quadratic phase below the
         Nyquist frequency; its output pitch, the same ``lambda * abs(z) / (N * dx)``, is
         then no finer than the pixel size. At 1 both are sampled and give the same output
-        pitch.
+        pitch. Each propagator's ``get_sampling_numbers`` restates its condition as a
+        sampling number of at least 1.
 
         Uses the magnitude of the distance: the sampling requirement does not depend on
         which way the wavefield travels.
@@ -245,13 +246,25 @@ class AngularSpectrumPropagator(WavefieldPropagator):
         return parameters.pixel_height_m, parameters.pixel_width_m
 
     @staticmethod
+    def get_sampling_numbers(parameters: WavefieldPropagatorParameters) -> tuple[float, float]:
+        """Per-axis sampling number ``S = N * q**2 / (lambda * abs(z))``, ordered (y, x),
+        where ``q`` is the output pixel size.
+
+        ``q`` is the pixel size, so ``S`` is the sampling ratio of
+        :meth:`WavefieldPropagatorParameters.get_sampling_ratios`. The transfer function is
+        sampled up to the spatial frequency ``S / (2 * q)``, so ``S >= 1`` samples every
+        frequency that the grid holds.
+        """
+        return parameters.get_sampling_ratios()
+
+    @staticmethod
     def get_undersampled_axes(
         parameters: WavefieldPropagatorParameters, rtol: float = PROPAGATOR_SAMPLING_RTOL
     ) -> dict[str, float]:
-        """Axes (``"y"``, ``"x"``) whose sampling ratio is below ``1 - rtol``, mapped to the
-        ratio; see :meth:`WavefieldPropagatorParameters.get_sampling_ratios`."""
-        ratios = zip(("y", "x"), parameters.get_sampling_ratios())
-        return {axis: ratio for axis, ratio in ratios if ratio < 1 - rtol}
+        """Axes (``"y"``, ``"x"``) whose sampling number is below ``1 - rtol``, mapped to the
+        sampling number; see :meth:`get_sampling_numbers`."""
+        numbers = zip(("y", "x"), AngularSpectrumPropagator.get_sampling_numbers(parameters))
+        return {axis: number for axis, number in numbers if number < 1 - rtol}
 
     def __init__(self, parameters: WavefieldPropagatorParameters) -> None:
         super().__init__()
@@ -322,13 +335,26 @@ class FresnelTransformPropagator(WavefieldPropagator):
         )
 
     @staticmethod
+    def get_sampling_numbers(parameters: WavefieldPropagatorParameters) -> tuple[float, float]:
+        """Per-axis sampling number ``S = N * q**2 / (lambda * abs(z))``, ordered (y, x),
+        where ``q`` is the output pixel size.
+
+        ``S`` is the reciprocal of the sampling ratio of
+        :meth:`WavefieldPropagatorParameters.get_sampling_ratios`. The input quadratic phase
+        is sampled within ``N * q / 2`` of the center, and the input window is
+        ``N * q / S``, so ``S >= 1`` samples it across the whole window.
+        """
+        ratio_y, ratio_x = parameters.get_sampling_ratios()
+        return 1 / ratio_y, 1 / ratio_x
+
+    @staticmethod
     def get_undersampled_axes(
         parameters: WavefieldPropagatorParameters, rtol: float = PROPAGATOR_SAMPLING_RTOL
     ) -> dict[str, float]:
-        """Axes (``"y"``, ``"x"``) whose sampling ratio is above ``1 + rtol``, mapped to the
-        ratio; see :meth:`WavefieldPropagatorParameters.get_sampling_ratios`."""
-        ratios = zip(("y", "x"), parameters.get_sampling_ratios())
-        return {axis: ratio for axis, ratio in ratios if ratio > 1 + rtol}
+        """Axes (``"y"``, ``"x"``) whose sampling number is below ``1 - rtol``, mapped to the
+        sampling number; see :meth:`get_sampling_numbers`."""
+        numbers = zip(("y", "x"), FresnelTransformPropagator.get_sampling_numbers(parameters))
+        return {axis: number for axis, number in numbers if number < 1 - rtol}
 
     def __init__(self, parameters: WavefieldPropagatorParameters) -> None:
         super().__init__()

@@ -146,10 +146,11 @@ distance, the near-field propagator:
   as in the far field, so the measured intensity is cropped about the detector
   center and keeps its pitch. At each coarse level the object and probe are shifted
   by a fraction of a pixel, so that the detector center sees the same point as at
-  full resolution, and the next level undoes the shift. A coarse level is
-  correctly sampled only while its pixel size, which grows with the downsampling
-  factor, is at most the simulated detector pitch. Before the first level, the
-  workflow warns about levels beyond that.
+  full resolution, and the next level undoes the shift. Cropping divides the
+  sampling number ``S = N * q ** 2 / (lambda * abs(z))``, with ``q`` the simulated
+  detector pitch, by the downsampling factor, so a coarse level is correctly
+  sampled only while the factor is at most ``S`` at full resolution. Before the
+  first level, the workflow warns about levels beyond that.
 
 Every level uses the propagator set in
 ``task_options.reconstructor_options.forward_model_options.near_field_propagator``.

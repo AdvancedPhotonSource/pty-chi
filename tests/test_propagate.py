@@ -371,11 +371,20 @@ def test_sampling_ratios_output_pitches_and_undersampled_axes_are_per_axis():
     assert FresnelTransformPropagator.get_output_pixel_size_m(parameters) == pytest.approx(
         (5e-11 / (32 * 2e-6), 5e-11 / (64 * 0.5e-6))
     )
+    # The sampling number N * q**2 / (lambda |z|), with q the output pixel size: the ratio
+    # for angular spectrum, its reciprocal for the Fresnel transform.
+    for propagator, numbers in [
+        (AngularSpectrumPropagator, (2.56, 0.32)),
+        (FresnelTransformPropagator, (1 / 2.56, 1 / 0.32)),
+    ]:
+        assert propagator.get_sampling_numbers(parameters) == pytest.approx(numbers)
+        pitch_y, pitch_x = propagator.get_output_pixel_size_m(parameters)
+        assert numbers == pytest.approx((32 * pitch_y**2 / 5e-11, 64 * pitch_x**2 / 5e-11))
     assert AngularSpectrumPropagator.get_undersampled_axes(parameters) == pytest.approx(
         {"x": 0.32}
     )
     assert FresnelTransformPropagator.get_undersampled_axes(parameters) == pytest.approx(
-        {"y": 2.56}
+        {"y": 1 / 2.56}
     )
     backward = _params(
         -0.5, wavelength_m=1e-10, width_px=64, height_px=32,
@@ -399,6 +408,9 @@ def test_both_propagators_accept_the_sampling_boundary(pixel_size_m):
     finer = _params(0.8, wavelength_m=1e-9, width_px=3200, height_px=3200,
                     pixel_width_m=0.5e-6 * (1 - 1e-5))
     assert set(AngularSpectrumPropagator.get_undersampled_axes(finer)) == {"y", "x"}
+    coarser = _params(0.8, wavelength_m=1e-9, width_px=3200, height_px=3200,
+                      pixel_width_m=0.5e-6 * (1 + 1e-5))
+    assert set(FresnelTransformPropagator.get_undersampled_axes(coarser)) == {"y", "x"}
 
 
 def test_near_field_gold_geometry_keeps_a_wide_margin_on_angular_spectrum():

@@ -102,17 +102,30 @@ would magnify it.
 and size of the wave-grid pixels along an axis:
 
 - ``ANGULAR_SPECTRUM`` keeps the sampling between planes, so the simulated detector
-  pitch is the pixel size. Set ``dx = q``.
+  pitch is the pixel size. Set ``dx = q``. The real-space window is then the simulated
+  detector, ``N_wave * q``, which suits illumination that fills the detector.
 - ``FRESNEL_TRANSFORM`` simulates the detector at the pitch
-  ``lambda * abs(z) / (N_wave * dx)``. Set ``dx = lambda * abs(z) / (N_wave * q)``.
+  ``lambda * abs(z) / (N_wave * dx)``. Set ``dx = lambda * abs(z) / (N_wave * q)``. The
+  real-space window is then ``lambda * abs(z) / q``, as in the far field, which suits a
+  probe that is compact relative to the detector.
 
-The angular spectrum is correctly sampled when ``N_wave * dx ** 2 >= lambda * abs(z)``,
-and the Fresnel transform when ``N_wave * dx ** 2 <= lambda * abs(z)``. With these pixel
-sizes, both conditions become ``N_wave >= lambda * abs(z) / q ** 2``. A grid of
-``U * N`` pixels therefore suffices only if ``N * p ** 2 >= U * lambda * abs(z)``;
-otherwise, use a larger grid. The forward model logs the detector pitch that the
-selected propagator implies at the DEBUG level, for comparison with the detector
-calibration, and warns when the propagator is undersampled.
+Both are correctly sampled when the sampling number
+``S = N_wave * q ** 2 / (lambda * abs(z))`` is at least 1. For the angular spectrum,
+this samples the transfer function at every spatial frequency the grid holds; for the
+Fresnel transform, it samples the input quadratic phase across the whole window, which
+is then no wider than the simulated detector. A grid of ``U * N`` pixels has
+``S = N * p ** 2 / (U * lambda * abs(z))``, so it suffices only if
+``N * p ** 2 >= U * lambda * abs(z)``; otherwise, use a larger grid. The forward model
+logs the detector pitch that the selected propagator implies, and ``S``, at the DEBUG
+level, for comparison with the detector calibration, and warns when ``S`` is below 1.
+
+The simulation is exact only for light that lands on the simulated detector: exit-wave
+content at position ``x`` with spatial frequency ``f`` arrives at
+``x + lambda * abs(z) * f``, and content that arrives farther than ``N_wave * q / 2``
+from the center wraps around. A grid larger than ``U * N`` pixels leaves a margin around
+the detector for such light, which is cropped after binning. ``S >= 1`` alone does not
+ensure this; with the Fresnel transform, for example, the probe must also fit in the
+window.
 
 Set up the grid from one of two starting points:
 

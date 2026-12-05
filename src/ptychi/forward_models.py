@@ -36,7 +36,9 @@ NEAR_FIELD_PROPAGATOR_CLASSES = {
 NEAR_FIELD_PROPAGATOR_CHOICE = (
     "Choose ANGULAR_SPECTRUM if the pixel size is the detector pitch divided by "
     "`simulated_intensity_binning_factor` U, or FRESNEL_TRANSFORM if it is "
-    "U * wavelength * abs(distance) / (N * detector pitch) on a wave grid of N pixels."
+    "U * wavelength * abs(distance) / (N * detector pitch) on a wave grid of N pixels. "
+    "For a new setup, angular spectrum suits illumination that fills the detector, and the "
+    "Fresnel transform a probe that is compact relative to the detector."
 )
 
 
@@ -76,6 +78,14 @@ def _format_lengths_m(lengths: tuple[float, float]) -> str:
     if lengths[0] == lengths[1]:
         return f"{lengths[0]:.6g} m"
     return f"{lengths[0]:.6g} m (y) x {lengths[1]:.6g} m (x)"
+
+
+def _format_sampling_numbers(numbers: dict[str, float]) -> str:
+    """Format per-axis sampling numbers, keyed by ``"y"`` and ``"x"``, as one value when
+    both axes are given and equal."""
+    if len(numbers) == 2 and numbers["y"] == numbers["x"]:
+        return f"{numbers['y']:.4g}"
+    return ", ".join(f"{number:.4g} ({axis})" for axis, number in numbers.items())
 
 
 def get_implicit_near_field_propagator_warning(
@@ -846,8 +856,8 @@ class PlanarPtychographyForwardModel(ForwardModel):
     def report_near_field_propagator(
         self, parameters: WavefieldPropagatorParameters, propagator: NearFieldPropagators
     ) -> None:
-        """Log the detector pitch the near-field propagator implies, and warn about an
-        automatic selection or an undersampled propagator, once per geometry."""
+        """Log the detector pitch and sampling number of the near-field propagator, and warn
+        about an automatic selection or an undersampled propagator, once per geometry."""
         if parameters == self._reported_propagator_parameters:
             return
         self._reported_propagator_parameters = parameters
@@ -856,26 +866,34 @@ class PlanarPtychographyForwardModel(ForwardModel):
             logger.warning(
                 get_implicit_near_field_propagator_warning(parameters, propagator, factor)
             )
+        propagator_class = NEAR_FIELD_PROPAGATOR_CLASSES[propagator]
         grid = f"{parameters.height_px} x {parameters.width_px}"
         pixel_size = (parameters.pixel_height_m, parameters.pixel_width_m)
+        pitch = get_implied_detector_pitch_m(parameters, propagator, factor)
+        numbers = dict(zip("yx", propagator_class.get_sampling_numbers(parameters)))
+        sampling_number = (
+            "the sampling number S = N * q**2 / (wavelength * abs(distance)), with the "
+            "simulated detector pitch q = "
+            f"{_format_lengths_m(propagator_class.get_output_pixel_size_m(parameters))},"
+        )
         logger.debug(
             f"Near-field propagation uses {propagator.name} on a {grid} wave grid with pixel "
             f"size {_format_lengths_m(pixel_size)}; with `simulated_intensity_binning_factor` "
-            f"= {factor} this implies a detector pitch of "
-            f"{_format_lengths_m(get_implied_detector_pitch_m(parameters, propagator, factor))}."
+            f"= {factor} this implies a detector pitch of {_format_lengths_m(pitch)}, and "
+            f"{sampling_number} is {_format_sampling_numbers(numbers)}."
         )
-        undersampled = NEAR_FIELD_PROPAGATOR_CLASSES[propagator].get_undersampled_axes(parameters)
+        undersampled = propagator_class.get_undersampled_axes(parameters)
         if undersampled:
             if propagator == NearFieldPropagators.ANGULAR_SPECTRUM:
-                condition = "at least 1, or its transfer function aliases"
+                consequence = "content above the spatial frequency S / (2 * q)"
             else:
-                condition = "at most 1, or its input quadratic phase aliases"
-            ratios = ", ".join(f"{ratio:.4g} ({axis})" for axis, ratio in undersampled.items())
+                consequence = "content farther than N * q / 2 from the center"
             logger.warning(
-                f"{propagator.name} is undersampled on the {grid} wave grid: N * dx**2 / "
-                f"(wavelength * abs(distance)) is {ratios} but must be {condition}. "
+                f"{propagator.name} is undersampled on the {grid} wave grid: {sampling_number} "
+                f"is {_format_sampling_numbers(undersampled)} but must be at least 1. Below 1, "
+                f"exit-wave {consequence} wraps around. "
                 "`ptychi.utils.get_suggested_wave_grid_size` gives the smallest wave grid "
-                "that samples both propagators at the detector pitch."
+                "with S of at least 1 at the detector pitch."
             )
 
     def extract_object_patches(self, indices: Tensor) -> Tensor:

@@ -185,10 +185,12 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
         """Warn once, before any level runs, about undersampled Fresnel-transform levels.
 
         A Fresnel-transform level crops the detector, which keeps the detector pitch and the
-        real-space window, so its pixel size grows with the downsampling factor f. Its
-        sampling condition ``N * dx**2 <= wavelength * abs(z)`` then holds only while
-        ``f * dx`` is at most the simulated detector pitch. The forward model reports the
-        full-resolution level itself.
+        real-space window, so its pixel size grows with the downsampling factor f and its
+        sampling number ``N * q**2 / (wavelength * abs(z))`` shrinks by f. The level is
+        sampled only while f is at most the full-resolution sampling number, which is the
+        simulated detector pitch divided by the pixel size; levels are rounded to whole
+        pixels, so this holds exactly when the probe shape is divisible by f. The forward
+        model reports the full-resolution level itself.
         """
         if self._near_field_propagator != NearFieldPropagators.FRESNEL_TRANSFORM:
             return
@@ -204,14 +206,17 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
         ]
         if not undersampled:
             return
-        max_factor = 1 / max(self._get_propagator_parameters(factor=1).get_sampling_ratios())
+        sampling_number = min(
+            FresnelTransformPropagator.get_sampling_numbers(self._get_propagator_parameters(1))
+        )
         logger.warning(
             "The FRESNEL_TRANSFORM levels with downsampling factors "
             f"{', '.join(str(factor) for factor in undersampled)} are undersampled. Each level "
-            "crops the detector, which keeps the detector pitch and the real-space window, so "
-            "the pixel size grows with the factor; levels stay sampled up to a factor of "
-            f"{max_factor:.3g}, the simulated detector pitch divided by the pixel size. Use "
-            "fewer levels, or a larger wave grid with a smaller pixel size (see "
+            "crops the detector, which keeps the simulated detector pitch q and divides the "
+            "sampling number S = N * q**2 / (wavelength * abs(distance)) by the factor f, and S "
+            f"is {sampling_number:.3g} at full resolution. At those levels, exit-wave content "
+            "farther than N * q / (2 * f) from the center wraps around. Use fewer levels, or a "
+            "larger wave grid with a smaller pixel size (see "
             "`ptychi.utils.get_suggested_wave_grid_size`)."
         )
 

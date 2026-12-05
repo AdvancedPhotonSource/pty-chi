@@ -559,6 +559,8 @@ def test_unselected_propagator_is_resolved_once_at_full_resolution(monkeypatch, 
     messages = [record.getMessage() for record in caplog.records]
     assert sum("is UNSELECTED" in message for message in messages) == 1
     assert sum("downsampling factors 4, 2 are undersampled" in message for message in messages) == 1
+    # 1 / (11 * (1 um)**2 / (lambda z)) along x.
+    assert sum("S is 2 at full resolution" in message for message in messages) == 1
 
 
 @pytest.mark.parametrize(
