@@ -135,7 +135,7 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
         if i_level == 0:
             return {
                 "object_data": self._resize_spatial_data(self.object_data, object_target),
-                "probe_data": self._resize_spatial_data(self.probe_data, probe_target),
+                "probe_data": self._resize_probe(self.probe_data, probe_target),
                 "probe_position_x_px": self.probe_position_x_px / factor,
                 "probe_position_y_px": self.probe_position_y_px / factor,
                 "opr_mode_weights_data": (
@@ -153,7 +153,7 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
             "object_data": self._resize_spatial_data(
                 self._get_task_tensor(previous_task, "object"), object_target
             ),
-            "probe_data": self._resize_spatial_data(
+            "probe_data": self._resize_probe(
                 self._get_task_tensor(previous_task, "probe"), probe_target
             ),
             "probe_position_x_px": previous_positions[:, 1] * position_scale,
@@ -180,6 +180,20 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
             max(1, math.floor(height / factor + 0.5)),
             max(1, math.floor(width / factor + 0.5)),
         )
+
+    def _resize_probe(self, probe: Tensor, size: tuple[int, int]) -> Tensor:
+        """Resize probe modes and match the count scale of the level's diffraction data.
+
+        A far-field crop keeps the counts in each retained detector pixel. With an
+        orthonormal FFT, a uniform probe of amplitude a on P pixels gives P * |a|²
+        counts at DC. Scale the interpolated amplitude by sqrt(P_in / P_out) using
+        the actual, rounded grid sizes. Interpolation can still attenuate fine detail.
+        """
+        resized = self._resize_spatial_data(probe, size)
+        distance = self.task_options.data_options.free_space_propagation_distance_m
+        if not math.isfinite(distance) and probe.shape[-2:] != size:
+            resized.mul_(math.sqrt(math.prod(probe.shape[-2:]) / math.prod(size)))
+        return resized
 
     @staticmethod
     def _resize_spatial_data(data: Tensor, size: tuple[int, int]) -> Tensor:
