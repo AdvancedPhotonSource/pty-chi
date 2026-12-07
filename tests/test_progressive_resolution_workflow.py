@@ -7,6 +7,7 @@ from pydantic import ValidationError
 import ptychi.api as api
 import ptychi.image_proc as image_proc
 import ptychi.workflows.progressive_resolution as progressive_resolution_module
+from ptychi.propagate import FourierPropagator
 from ptychi.workflows import ProgressiveResolutionWorkflow
 
 
@@ -298,6 +299,32 @@ def test_workflow_runs_rounded_levels_and_transfers_results(monkeypatch):
         workflow.run()
 
 
+def test_far_field_probe_predicts_cropped_counts_at_every_level(monkeypatch):
+    _reset_fake_task()
+    monkeypatch.setattr(progressive_resolution_module, "PtychographyTask", _FakeTask)
+    monkeypatch.setattr(_FakeTask, "run", lambda self: None)
+    options = _task_options()
+    options.data_options.fft_shift = True
+    data = _workflow_data()
+    # A unit probe on a transparent object puts one count per probe pixel into DC.
+    height, width = data["probe_data"].shape[-2:]
+    data["diffraction_data"].zero_()
+    data["diffraction_data"][:, height // 2, width // 2] = height * width
+    workflow = ProgressiveResolutionWorkflow(
+        options,
+        workflow_options=api.ProgressiveResolutionWorkflowOptions(
+            num_resolution_levels=3, num_epochs_all_levels=[1, 1, 1]
+        ),
+        **data,
+    )
+    workflow.run()
+
+    for task in workflow.tasks:
+        probe = task.input_data["probe_data"][0, 0]
+        intensity = FourierPropagator()(probe).abs().square()
+        torch.testing.assert_close(torch.fft.fftshift(intensity), task.dataset.patterns[0])
+
+
 def test_reciprocal_crop_respects_fft_shift():
     options = _task_options()
     options.data_options.fft_shift = True
@@ -341,6 +368,9 @@ def test_near_field_data_and_mask_are_resized_in_real_space():
         **data,
     )
     expected_size = (5, 6)
+
+    level = workflow._build_level_data(i_level=0, factor=2)
+    torch.testing.assert_close(level["probe_data"], torch.ones_like(level["probe_data"]))
 
     resized_data = workflow._build_level_diffraction_data(factor=2)
     expected_data = torch.nn.functional.interpolate(
