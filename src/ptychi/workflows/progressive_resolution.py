@@ -161,6 +161,12 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
             )
         return propagator
 
+    @property
+    def _crops_patterns(self) -> bool:
+        """Whether coarse levels crop the patterns and keep the detector pitch: in the far
+        field and with the Fresnel transform, which tie the pitch to the real-space window."""
+        return self._near_field_propagator in (None, NearFieldPropagators.FRESNEL_TRANSFORM)
+
     def _get_propagator_parameters(self, factor: int) -> WavefieldPropagatorParameters:
         """Near-field propagator parameters at the level with the given downsampling factor,
         computed as the forward model will from the level's probe shape and pixel size."""
@@ -336,15 +342,15 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
     ) -> Tensor:
         """Resize probe modes and match the count scale of the level's diffraction data.
 
-        A far-field crop keeps the counts in each retained detector pixel. With an
-        orthonormal FFT, a uniform probe of amplitude a on P pixels gives P * |a|²
-        counts at DC. Scale the interpolated amplitude by sqrt(P_in / P_out) using
-        the actual, rounded grid sizes. Interpolation can still attenuate fine detail.
-        The offsets are those of :meth:`_resize_spatial_data`.
+        A far-field or Fresnel-transform crop keeps the counts in each retained detector
+        pixel. Both transforms conserve the count, so a uniform probe of amplitude a on P
+        pixels gives P * |a|² counts. Scale the interpolated amplitude by sqrt(P_in / P_out)
+        using the actual, rounded grid sizes. Interpolation can still attenuate fine detail.
+        Angular-spectrum levels resize their patterns like the probe and need no scale. The
+        offsets are those of :meth:`_resize_spatial_data`.
         """
         resized = self._resize_spatial_data(probe, size, input_offset, output_offset)
-        distance = self.task_options.data_options.free_space_propagation_distance_m
-        if not math.isfinite(distance) and probe.shape[-2:] != size:
+        if self._crops_patterns and probe.shape[-2:] != size:
             resized.mul_(math.sqrt(math.prod(probe.shape[-2:]) / math.prod(size)))
         return resized
 

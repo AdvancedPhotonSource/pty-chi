@@ -604,10 +604,15 @@ def test_fresnel_transform_levels_keep_the_detector_center_registered(propagator
     the probe and the object so that its pixel i samples full-resolution pixel factor * i,
     and the next level undoes the shift. Angular-spectrum levels keep the extent-aligned
     resizing, which samples factor * i + (factor - 1) / 2, like their resized patterns.
-    Bilinear interpolation reproduces both exactly on a ramp, away from the edges."""
+    Bilinear interpolation reproduces both exactly on a ramp, away from the edges. A Fresnel
+    level's probe also carries the counts of its cropped patterns, factor**2 times those of
+    the resized probe."""
 
     def start(factor):
         return 0.0 if fresnel else (factor - 1) / 2
+
+    def count_scale(factor):
+        return factor if fresnel else 1
 
     def ramp(size, factor):
         values = start(factor) + factor * torch.arange(size, dtype=torch.float32, device="cpu")
@@ -631,15 +636,20 @@ def test_fresnel_transform_levels_keep_the_detector_center_registered(propagator
             # The previous level, as reconstructed without change.
             workflow.tasks.append(_LevelResults({
                 "object_data": ramp(32 // (2 * factor), 2 * factor)[None],
-                "probe_data": ramp(16 // (2 * factor), 2 * factor)[None, None],
+                "probe_data": (
+                    count_scale(2 * factor) * ramp(16 // (2 * factor), 2 * factor)[None, None]
+                ),
                 "probe_position_x_px": data["probe_position_x_px"] / (2 * factor),
                 "probe_position_y_px": data["probe_position_y_px"] / (2 * factor),
                 "opr_mode_weights_data": data["opr_mode_weights_data"],
             }))
         level = workflow._build_level_data(i_level=i_level, factor=factor)
-        for name, size in (("probe_data", 16 // factor), ("object_data", 32 // factor)):
+        for name, size, scale in (
+            ("probe_data", 16 // factor, count_scale(factor)),
+            ("object_data", 32 // factor, 1),
+        ):
             values = level[name].reshape(-1, size, size)[0]
-            expected = ramp(size, factor)
+            expected = scale * ramp(size, factor)
             interior = slice(1, -1)
             torch.testing.assert_close(values[interior, interior], expected[interior, interior])
         torch.testing.assert_close(
@@ -679,7 +689,7 @@ def _smooth_field(shape, cutoff, seed):
 @torch.no_grad()
 def test_fresnel_transform_level_matches_its_cropped_patterns(monkeypatch, numerical_cpu):
     """The coarse level's forward model, evaluated on the resized object and probe,
-    reproduces the cropped full-resolution patterns up to a scale. Without the shift of
+    reproduces the cropped full-resolution patterns, counts included. Without the shift of
     test_fresnel_transform_levels_keep_the_detector_center_registered it is an eighth of
     a detector pixel off."""
     size, pitch_m, wavelength_m = 64, 1e-6, 1e-9
@@ -732,8 +742,7 @@ def test_fresnel_transform_level_matches_its_cropped_patterns(monkeypatch, numer
             2 * pixel_size_m, level_patterns, level["object_data"], level["probe_data"],
             level["probe_position_x_px"], level["probe_position_y_px"],
         )
-        scale = (model * level_patterns).sum() / (model * model).sum()
-        return ((scale * model - level_patterns).norm() / level_patterns.norm()).item()
+        return ((model - level_patterns).norm() / level_patterns.norm()).item()
 
     assert coarse_level_error() < 1e-6
     monkeypatch.setattr(

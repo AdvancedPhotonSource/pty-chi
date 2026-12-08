@@ -83,10 +83,12 @@ probe from the previous task, scales the reconstructed probe positions, and
 copies the OPR mode weights. The final task therefore uses the full-resolution
 data and the original object pixel size.
 
-For far-field data, each retained detector pixel keeps its measured counts.
-When resizing the probe between grids with ``P_in`` and ``P_out`` spatial pixels,
-the workflow multiplies its interpolated amplitude by ``sqrt(P_in / P_out)``
-to account for the normalization of the Fourier transform.
+For far-field data, and for near-field data with the Fresnel transform, each
+retained detector pixel keeps its measured counts (see
+`Far-field and near-field data`_). When resizing the probe between grids with
+``P_in`` and ``P_out`` spatial pixels, the workflow multiplies its interpolated
+amplitude by ``sqrt(P_in / P_out)`` to account for the normalization of the
+transform.
 
 
 Basic usage
