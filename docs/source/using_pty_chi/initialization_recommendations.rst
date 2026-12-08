@@ -119,13 +119,9 @@ is then no wider than the simulated detector. A grid of ``U * N`` pixels has
 logs the detector pitch that the selected propagator implies, and ``S``, at the DEBUG
 level, for comparison with the detector calibration, and warns when ``S`` is below 1.
 
-The simulation is exact only for light that lands on the simulated detector: exit-wave
-content at position ``x`` with spatial frequency ``f`` arrives at
-``x + lambda * abs(z) * f``, and content that arrives farther than ``N_wave * q / 2``
-from the center wraps around. A grid larger than ``U * N`` pixels leaves a margin around
-the detector for such light, which is cropped after binning. ``S >= 1`` alone does not
-ensure this; with the Fresnel transform, for example, the probe must also fit in the
-window.
+Even when ``S >= 1``, light that propagates beyond the simulated detector can wrap around
+to the opposite side; a grid larger than ``U * N`` pixels leaves a margin for it, which
+is cropped after binning.
 
 Set up the grid from one of two starting points:
 
@@ -139,10 +135,21 @@ Set up the grid from one of two starting points:
            detector_shape, detector_pitch_m, wavelength_m, distance_m, binning_factor=U
        )
        q = detector_pitch_m / U
-       pixel_size_m = q                                          # ANGULAR_SPECTRUM
-       pixel_size_m = wavelength_m * abs(distance_m) / (w * q)   # FRESNEL_TRANSFORM
 
-   A larger grid also works; for the Fresnel transform, compute the pixel size from the
+   Then set the pixel size for the chosen propagator. With ``ANGULAR_SPECTRUM``, the
+   pixels are square, of size ``q``::
+
+       options.object_options.pixel_size_m = q
+
+   With ``FRESNEL_TRANSFORM``, the pixel size along each axis follows from the grid size
+   along it, so a grid with ``h != w`` has rectangular pixels::
+
+       pixel_width_m = wavelength_m * abs(distance_m) / (w * q)
+       pixel_height_m = wavelength_m * abs(distance_m) / (h * q)
+       options.object_options.pixel_size_m = pixel_width_m
+       options.object_options.pixel_size_aspect_ratio = pixel_width_m / pixel_height_m
+
+   A larger grid also works; for the Fresnel transform, compute the pixel sizes from the
    grid size actually used. Resample an initial probe to the pixel size and pad or crop
    it to the grid.
 2. **A calibrated earlier reconstruction with the same detector geometry.** Its
