@@ -559,21 +559,25 @@ def test_fresnel_transform_levels_crop_the_detector(fft_shift):
 
 
 def test_unselected_propagator_is_resolved_once_at_full_resolution(monkeypatch, caplog):
-    """At full resolution, 11 * (1 um)**2 / (lambda z) = 0.5 along x selects the Fresnel
+    """At full resolution, 12 * (1 um)**2 / (lambda z) = 1 / 1.5 selects the Fresnel
     transform; the coarse levels, where the automatic selection would pick angular
     spectrum, keep it, and their undersampling is reported once, up front."""
     _reset_fake_task()
     monkeypatch.setattr(progressive_resolution_module, "PtychographyTask", _FakeTask)
     options = _near_field_options(
-        api.NearFieldPropagators.UNSELECTED, distance_m=11e-12 / (0.5 * 1e-9)
+        api.NearFieldPropagators.UNSELECTED, distance_m=1.5 * 12e-12 / 1e-9
     )
     options.object_options.pixel_size_m = 1e-6
+    data = _workflow_data()
+    data["probe_data"] = torch.ones((1, 1, 12, 12), dtype=torch.complex64, device="cpu")
+    data["diffraction_data"] = torch.ones((2, 12, 12), device="cpu")
+    data["valid_pixel_mask"] = None
     workflow = ProgressiveResolutionWorkflow(
         options,
         workflow_options=api.ProgressiveResolutionWorkflowOptions(
             num_resolution_levels=3, num_epochs_all_levels=[1, 1, 1]
         ),
-        **_workflow_data(),
+        **data,
     )
 
     with caplog.at_level(logging.WARNING, logger="ptychi.workflows.progressive_resolution"):
@@ -589,8 +593,87 @@ def test_unselected_propagator_is_resolved_once_at_full_resolution(monkeypatch, 
     messages = [record.getMessage() for record in caplog.records]
     assert sum("is UNSELECTED" in message for message in messages) == 1
     assert sum("downsampling factors 4, 2 are undersampled" in message for message in messages) == 1
-    # 1 / (11 * (1 um)**2 / (lambda z)) along x.
-    assert sum("S is 2 at full resolution" in message for message in messages) == 1
+    assert sum("S is 1.5 at full resolution" in message for message in messages) == 1
+
+
+@pytest.mark.parametrize(
+    "probe_shape,binning,num_levels,fragments",
+    [
+        # 64 and 32 pixels bin to 32 and 16, both even, so the optical axis opens the
+        # central detector pixel at both levels.
+        ((64, 64), 2, 2, None),
+        # Without binning, an odd coarse grid keeps the geometry.
+        ((66, 66), 1, 2, None),
+        # 68 pixels bin to 34, but 34 bin to 17, which moves the optical axis to the end of
+        # the central detector pixel.
+        (
+            (68, 68), 2, 2,
+            [
+                "level 1 of 2 (downsampling factor 2), the FRESNEL_TRANSFORM probe has 34 "
+                "pixels along y, which bin to 17 with `simulated_intensity_binning_factor` 2",
+                "sums the simulated pixels -1 to 0 from the optical axis, while at full "
+                "resolution (68 pixels) it sums 0 to 1",
+                "offset by 1/2 of a pixel",
+                "a probe shape divisible by 8.",
+            ],
+        ),
+        ((64, 68), 2, 2, ["has 34 pixels along x, which bin to 17"]),
+        # 65 pixels round to 33, whose window is 66 full-resolution pixels.
+        (
+            (65, 65), 1, 2,
+            [
+                "the FRESNEL_TRANSFORM probe has 33 pixels along y, rounded from 65",
+                "spans 66 full-resolution pixels instead of 65",
+                "at 65/66 of the pitch",
+                "a probe shape divisible by 2.",
+            ],
+        ),
+        # 66 pixels keep the geometry at factor 2 but round to 17 at factor 4.
+        (
+            (66, 66), 1, 3,
+            [
+                "level 1 of 3 (downsampling factor 4)",
+                "has 17 pixels along y, rounded from 66",
+                "a probe shape divisible by 4.",
+            ],
+        ),
+    ],
+)
+def test_fresnel_transform_levels_keep_the_detector_geometry(
+    monkeypatch, probe_shape, binning, num_levels, fragments
+):
+    """A Fresnel-transform level crops the patterns, so before any level runs, the workflow
+    rejects a level whose rounded wave grid would change the simulated detector pitch, or
+    whose binning would move its detector pixels relative to the optical axis."""
+    _reset_fake_task()
+    monkeypatch.setattr(progressive_resolution_module, "PtychographyTask", _FakeTask)
+    options = _near_field_options(api.NearFieldPropagators.FRESNEL_TRANSFORM)
+    options.reconstructor_options.forward_model_options.simulated_intensity_binning_factor = (
+        binning
+    )
+    data = _workflow_data()
+    data["probe_data"] = torch.ones((1, 1, *probe_shape), dtype=torch.complex64, device="cpu")
+    data["diffraction_data"] = torch.ones(
+        (2, probe_shape[0] // binning, probe_shape[1] // binning), device="cpu"
+    )
+    data["valid_pixel_mask"] = None
+    workflow = ProgressiveResolutionWorkflow(
+        options,
+        workflow_options=api.ProgressiveResolutionWorkflowOptions(
+            num_resolution_levels=num_levels, num_epochs_all_levels=[1] * num_levels
+        ),
+        **data,
+    )
+
+    if fragments is None:
+        workflow.run()
+        assert len(workflow.tasks) == num_levels
+        return
+    with pytest.raises(ValueError) as error:
+        workflow.run()
+    for fragment in fragments:
+        assert fragment in str(error.value)
+    assert workflow.tasks == []
 
 
 @pytest.mark.parametrize(
@@ -686,13 +769,23 @@ def _smooth_field(shape, cutoff, seed):
     return field / field.abs().max()
 
 
+@pytest.mark.parametrize(
+    "size,binning,consistent",
+    [(64, 1, True), (66, 1, True), (64, 2, True), (65, 1, False), (68, 2, False)],
+)
 @torch.no_grad()
-def test_fresnel_transform_level_matches_its_cropped_patterns(monkeypatch, numerical_cpu):
+def test_fresnel_transform_level_matches_its_cropped_patterns(
+    monkeypatch, numerical_cpu, size, binning, consistent
+):
     """The coarse level's forward model, evaluated on the resized object and probe,
-    reproduces the cropped full-resolution patterns, counts included. Without the shift of
-    test_fresnel_transform_levels_keep_the_detector_center_registered it is an eighth of
-    a detector pixel off."""
-    size, pitch_m, wavelength_m = 64, 1e-6, 1e-9
+    reproduces the cropped full-resolution patterns, counts included, at the levels that
+    test_fresnel_transform_levels_keep_the_detector_geometry accepts. Without the shift of
+    test_fresnel_transform_levels_keep_the_detector_center_registered it is a fraction of
+    a detector pixel off. The rejected levels cannot reproduce them: 65 pixels round to
+    33, which simulate the detector at 65/66 of its pitch, and binning 68 and 34 pixels by
+    2 puts the optical axis at different points of the central detector pixel."""
+    # pitch_m is the simulated detector pitch, a binning factor finer than the detector's.
+    pitch_m, wavelength_m = 1e-6, 1e-9
     # N dx**2 / (lambda z) = 0.25 at full resolution and 0.5 at the coarse level.
     distance_m = 0.25 * size * pitch_m**2 / wavelength_m
 
@@ -708,6 +801,7 @@ def test_fresnel_transform_level_matches_its_cropped_patterns(monkeypatch, numer
         forward_model_options.near_field_propagator = api.NearFieldPropagators.FRESNEL_TRANSFORM
         forward_model_options.shift_operator = api.ShiftOperators.PATCH
         forward_model_options.pad_for_shift = 1
+        forward_model_options.simulated_intensity_binning_factor = binning
         return task_options
 
     def predict(pixel_size_m, patterns, object_data, probe_data, x, y):
@@ -725,7 +819,8 @@ def test_fresnel_transform_level_matches_its_cropped_patterns(monkeypatch, numer
     object_data = torch.exp(1j * _smooth_field((size + 32, size + 32), 0.03, 1))[None]
     offsets = torch.tensor([-4.0, 0.0, 4.0])
     x, y = offsets.repeat(3), offsets.repeat_interleave(3)
-    patterns = predict(pixel_size_m, torch.ones((9, size, size)), object_data, probe, x, y)
+    detector_shape = (size // binning, size // binning)
+    patterns = predict(pixel_size_m, torch.ones((9, *detector_shape)), object_data, probe, x, y)
     workflow = ProgressiveResolutionWorkflow(
         options(pixel_size_m),
         workflow_options=api.ProgressiveResolutionWorkflowOptions(
@@ -744,6 +839,9 @@ def test_fresnel_transform_level_matches_its_cropped_patterns(monkeypatch, numer
         )
         return ((model - level_patterns).norm() / level_patterns.norm()).item()
 
+    if not consistent:
+        assert coarse_level_error() > 1e-2
+        return
     assert coarse_level_error() < 1e-6
     monkeypatch.setattr(
         ProgressiveResolutionWorkflow, "_get_fresnel_transform_offset",

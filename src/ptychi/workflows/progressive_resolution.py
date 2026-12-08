@@ -39,6 +39,7 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
 
         self._validate_spatial_shapes()
         self._validate_simulated_intensity_binning()
+        self._validate_fresnel_transform_levels()
         self._check_fresnel_transform_sampling()
         self._completed = False
         for i_level in range(self.workflow_options.num_resolution_levels):
@@ -187,6 +188,64 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
             propagation_distance_m=options.data_options.free_space_propagation_distance_m,
         )
 
+    def _validate_fresnel_transform_levels(self) -> None:
+        """Check, before any level runs, that every coarse Fresnel-transform level keeps the
+        detector geometry of its cropped patterns.
+
+        A Fresnel-transform level crops the patterns, so its forward model must keep the
+        simulated detector pitch and the position of the detector pixels relative to the
+        optical axis. Along each axis of a probe of ``N`` pixels, at downsampling factor
+        ``f`` and ``simulated_intensity_binning_factor`` ``U``:
+
+        - The pitch is ``wavelength * abs(z) / (N * dx)``. The level's ``N / f`` pixels of
+          size ``f * dx`` keep it only if ``f`` divides ``N``; a rounded grid spans another
+          window.
+        - The Fresnel transform maps wave-grid pixel ``N // 2`` to the optical axis, and
+          binning sums blocks of ``U`` pixels from the first, so the optical axis falls on
+          simulated pixel ``(N // 2) % U`` of its detector pixel. A level that moves it
+          offsets its detector pixels from the cropped ones by a fraction of a pixel. For
+          ``U >= 2``, keeping it requires an even number of binned pixels at the level.
+        """
+        if self._near_field_propagator != NearFieldPropagators.FRESNEL_TRANSFORM:
+            return
+        binning = (
+            self.task_options.reconstructor_options.forward_model_options
+            .simulated_intensity_binning_factor
+        )
+        num_levels = self.workflow_options.num_resolution_levels
+        coarsest_factor = self._get_downsampling_factor(0)
+        divisor = coarsest_factor if binning == 1 else 2 * binning * coarsest_factor
+        remedy = f"Use fewer levels, or a probe shape divisible by {divisor}."
+        for i_level in range(num_levels - 1):
+            factor = self._get_downsampling_factor(i_level)
+            level_shape = self._target_spatial_shape(self.probe_data, factor)
+            for axis, n_full, n_level in zip("yx", self.probe_data.shape[-2:], level_shape):
+                level = (
+                    f"At progressive-resolution level {i_level + 1} of {num_levels} "
+                    f"(downsampling factor {factor}), the FRESNEL_TRANSFORM probe has "
+                    f"{n_level} pixels along {axis}"
+                )
+                if n_full % factor:
+                    raise ValueError(
+                        f"{level}, rounded from {n_full}. Its wave grid then spans "
+                        f"{n_level * factor} full-resolution pixels instead of {n_full}, so it "
+                        f"simulates the detector at {n_full}/{n_level * factor} of the pitch "
+                        f"of its cropped patterns. {remedy}"
+                    )
+                offset_full = (n_full // 2) % binning
+                offset_level = (n_level // 2) % binning
+                if offset_level != offset_full:
+                    raise ValueError(
+                        f"{level}, which bin to {n_level // binning} with "
+                        f"`simulated_intensity_binning_factor` {binning}. Its central detector "
+                        f"pixel then sums the simulated pixels {-offset_level} to "
+                        f"{binning - 1 - offset_level} from the optical axis, while at full "
+                        f"resolution ({n_full} pixels) it sums {-offset_full} to "
+                        f"{binning - 1 - offset_full}, so the level's detector pixels are "
+                        f"offset by {abs(offset_level - offset_full)}/{binning} of a pixel "
+                        f"from its cropped patterns. {remedy}"
+                    )
+
     def _check_fresnel_transform_sampling(self) -> None:
         """Warn once, before any level runs, about undersampled Fresnel-transform levels.
 
@@ -194,9 +253,9 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
         real-space window, so its pixel size grows with the downsampling factor f and its
         sampling number ``N * q**2 / (wavelength * abs(z))`` shrinks by f. The level is
         sampled only while f is at most the full-resolution sampling number, which is the
-        simulated detector pitch divided by the pixel size; levels are rounded to whole
-        pixels, so this holds exactly when the probe shape is divisible by f. The forward
-        model reports the full-resolution level itself.
+        simulated detector pitch divided by the pixel size; this is exact because
+        :meth:`_validate_fresnel_transform_levels` requires f to divide the probe shape. The
+        forward model reports the full-resolution level itself.
         """
         if self._near_field_propagator != NearFieldPropagators.FRESNEL_TRANSFORM:
             return

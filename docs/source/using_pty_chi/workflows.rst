@@ -159,6 +159,21 @@ distance, the near-field propagator:
   sampled only while the factor is at most ``S`` at full resolution. Before the
   first level, the workflow warns about levels beyond that.
 
+A coarse Fresnel-transform level must predict its cropped patterns on the
+full-resolution detector pixels. Before the first level, the workflow therefore
+raises an error for a level where
+
+* the downsampling factor ``f`` does not divide a probe dimension, since the
+  rounded wave grid would span a different window and simulate a different
+  detector pitch; or
+* with ``simulated_intensity_binning_factor`` ``U`` of 2 or more, the probe bins
+  to an odd number of pixels along an axis, since the optical axis would then
+  fall at a different point of the central detector pixel than at full
+  resolution.
+
+Probe dimensions divisible by ``f`` without binning, or by ``2 * U * f`` with
+binning, where ``f`` is the factor of the coarsest level, satisfy both.
+
 Every level uses the propagator set in
 ``task_options.reconstructor_options.forward_model_options.near_field_propagator``.
 If it is UNSELECTED (deprecated), the workflow resolves it once with the
