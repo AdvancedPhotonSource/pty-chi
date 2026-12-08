@@ -475,6 +475,52 @@ def test_multilevel_workflow_runs_real_tasks():
     assert task.get_data_to_cpu("object").shape == data["object_data"].shape
 
 
+@pytest.mark.parametrize(
+    "probe_pixel_size_m,probe_aspect_ratio,probe_pixel_m",
+    [
+        (None, None, (0.8e-6, 1e-6)),
+        (1.2e-6, None, (0.96e-6, 1.2e-6)),
+        (None, 0.8, (1.25e-6, 1e-6)),
+        (1.2e-6, 0.8, (1.5e-6, 1.2e-6)),
+    ],
+    ids=["inherited", "width_only", "aspect_ratio_only", "both"],
+)
+def test_level_propagator_parameters_match_the_forward_model(
+    probe_pixel_size_m, probe_aspect_ratio, probe_pixel_m
+):
+    """The workflow predicts each level's propagator geometry before the level's task
+    exists, from the probe pixel (height, width), whose width and aspect ratio are each
+    inherited from the object when unset. The prediction matches the forward model."""
+    options = _near_field_options(api.NearFieldPropagators.FRESNEL_TRANSFORM)
+    options.reconstructor_options.batch_size = 2
+    options.object_options.pixel_size_m = 1e-6
+    options.object_options.pixel_size_aspect_ratio = 1.25
+    options.probe_options.pixel_size_m = probe_pixel_size_m
+    options.probe_options.pixel_size_aspect_ratio = probe_aspect_ratio
+    assert options.probe_options.get_pixel_size_m(options.object_options) == pytest.approx(
+        probe_pixel_m
+    )
+    workflow = ProgressiveResolutionWorkflow(
+        options,
+        workflow_options=api.ProgressiveResolutionWorkflowOptions(
+            num_resolution_levels=2, num_epochs_all_levels=[1, 1]
+        ),
+        diffraction_data=torch.ones((2, 16, 16), device="cpu"),
+        object_data=torch.ones((1, 48, 48), dtype=torch.complex64, device="cpu"),
+        probe_data=torch.ones((1, 1, 16, 16), dtype=torch.complex64, device="cpu"),
+        probe_position_x_px=torch.tensor([-1.0, 1.0], device="cpu"),
+        probe_position_y_px=torch.tensor([-1.0, 1.0], device="cpu"),
+    )
+
+    workflow.run()
+
+    for task, factor in zip(workflow.tasks, (2, 1)):
+        forward_model = task.reconstructor.forward_model
+        assert forward_model._reported_propagator_parameters == (
+            workflow._get_propagator_parameters(factor)
+        )
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
 def test_multilevel_workflow_offloads_real_gpu_tasks():
     options = _task_options()

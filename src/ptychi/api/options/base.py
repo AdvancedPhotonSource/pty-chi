@@ -830,6 +830,20 @@ class ProbeOptions(ParameterOptions):
     A separate step size for eigenmode update.
     """
 
+    def get_pixel_size_m(self, object_options: ObjectOptions) -> tuple[float, float]:
+        """Return the probe pixel (height, width) in meters.
+
+        ``pixel_size_m`` and ``pixel_size_aspect_ratio`` are inherited independently from
+        ``object_options`` when they are ``None``.
+        """
+        width = object_options.pixel_size_m if self.pixel_size_m is None else self.pixel_size_m
+        aspect_ratio = (
+            object_options.pixel_size_aspect_ratio
+            if self.pixel_size_aspect_ratio is None
+            else self.pixel_size_aspect_ratio
+        )
+        return width / aspect_ratio, width
+
     def check(self, options: "task_options.PtychographyTaskOptions"):
         super().check(options)
         self.center_constraint.check(options)

@@ -433,8 +433,7 @@ class PlanarPtychographyForwardModel(ForwardModel):
 
     @property
     def probe_pixel_size_m(self) -> float:
-        value = self.probe.options.pixel_size_m
-        return self.object.pixel_size_m if value is None else value
+        return self.probe.options.get_pixel_size_m(self.object.options)[1]
 
     @property
     def probe_pixel_size_aspect_ratio(self) -> float:
@@ -443,7 +442,7 @@ class PlanarPtychographyForwardModel(ForwardModel):
 
     @property
     def probe_pixel_height_m(self) -> float:
-        return self.probe_pixel_size_m / self.probe_pixel_size_aspect_ratio
+        return self.probe.options.get_pixel_size_m(self.object.options)[0]
 
     @property
     def object_pixel_height_m(self) -> float:

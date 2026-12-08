@@ -386,6 +386,9 @@ def test_sampling_ratios_output_pitches_and_undersampled_axes_are_per_axis():
     assert FresnelTransformPropagator.get_undersampled_axes(parameters) == pytest.approx(
         {"y": 1 / 2.56}
     )
+    # The threshold is shared through the base class, which defines no sampling number.
+    with pytest.raises(NotImplementedError):
+        FourierPropagator.get_undersampled_axes(parameters)
     backward = _params(
         -0.5, wavelength_m=1e-10, width_px=64, height_px=32,
         pixel_width_m=0.5e-6, pixel_height_m=2e-6,

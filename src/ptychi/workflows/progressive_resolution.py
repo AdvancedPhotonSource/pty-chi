@@ -174,19 +174,18 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
         """Near-field propagator parameters at the level with the given downsampling factor,
         computed as the forward model will from the level's probe shape and pixel size."""
         options = self.task_options
-        pixel_size_m = options.probe_options.pixel_size_m
-        if pixel_size_m is None:
-            pixel_size_m = options.object_options.pixel_size_m
-        aspect_ratio = options.probe_options.pixel_size_aspect_ratio
-        if aspect_ratio is None:
-            aspect_ratio = options.object_options.pixel_size_aspect_ratio
+        # The level scales the probe and object pixel sizes by the factor, a power of 2, so
+        # scaling the full-resolution pixel matches the level's forward model exactly.
+        pixel_height_m, pixel_width_m = options.probe_options.get_pixel_size_m(
+            options.object_options
+        )
         height_px, width_px = self._target_spatial_shape(self.probe_data, factor)
         return WavefieldPropagatorParameters.create_simple(
             wavelength_m=options.data_options.wavelength_m,
             width_px=width_px,
             height_px=height_px,
-            pixel_width_m=pixel_size_m * factor,
-            pixel_height_m=pixel_size_m * factor / aspect_ratio,
+            pixel_width_m=pixel_width_m * factor,
+            pixel_height_m=pixel_height_m * factor,
             propagation_distance_m=options.data_options.free_space_propagation_distance_m,
         )
 
@@ -384,13 +383,7 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
         options = self.task_options
         object_width = options.object_options.pixel_size_m
         object_height = object_width / options.object_options.pixel_size_aspect_ratio
-        probe_width = options.probe_options.pixel_size_m
-        if probe_width is None:
-            probe_width = object_width
-        probe_aspect_ratio = options.probe_options.pixel_size_aspect_ratio
-        if probe_aspect_ratio is None:
-            probe_aspect_ratio = options.object_options.pixel_size_aspect_ratio
-        probe_height = probe_width / probe_aspect_ratio
+        probe_height, probe_width = options.probe_options.get_pixel_size_m(options.object_options)
         return offset_y * probe_height / object_height, offset_x * probe_width / object_width
 
     def _resize_probe(

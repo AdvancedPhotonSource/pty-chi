@@ -211,6 +211,25 @@ class WavefieldPropagator(ABC, torch.nn.Module):
         """
         return False
 
+    @staticmethod
+    def get_sampling_numbers(parameters: WavefieldPropagatorParameters) -> tuple[float, float]:
+        """Per-axis sampling number ``S = N * q**2 / (lambda * abs(z))``, ordered (y, x),
+        where ``q`` is the output pixel size.
+
+        The near-field propagators define it, each for its own sampling condition, which
+        holds along an axis where ``S >= 1``.
+        """
+        raise NotImplementedError("Only near-field propagators define a sampling number.")
+
+    @classmethod
+    def get_undersampled_axes(
+        cls, parameters: WavefieldPropagatorParameters, rtol: float = PROPAGATOR_SAMPLING_RTOL
+    ) -> dict[str, float]:
+        """Axes (``"y"``, ``"x"``) whose sampling number is below ``1 - rtol``, mapped to the
+        sampling number; see :meth:`get_sampling_numbers`."""
+        numbers = zip(("y", "x"), cls.get_sampling_numbers(parameters))
+        return {axis: number for axis, number in numbers if number < 1 - rtol}
+
     @abstractmethod
     def propagate_forward(self, wavefield: ComplexTensor) -> ComplexTensor:
         pass
@@ -256,15 +275,6 @@ class AngularSpectrumPropagator(WavefieldPropagator):
         frequency that the grid holds.
         """
         return parameters.get_sampling_ratios()
-
-    @staticmethod
-    def get_undersampled_axes(
-        parameters: WavefieldPropagatorParameters, rtol: float = PROPAGATOR_SAMPLING_RTOL
-    ) -> dict[str, float]:
-        """Axes (``"y"``, ``"x"``) whose sampling number is below ``1 - rtol``, mapped to the
-        sampling number; see :meth:`get_sampling_numbers`."""
-        numbers = zip(("y", "x"), AngularSpectrumPropagator.get_sampling_numbers(parameters))
-        return {axis: number for axis, number in numbers if number < 1 - rtol}
 
     def __init__(self, parameters: WavefieldPropagatorParameters) -> None:
         super().__init__()
@@ -346,15 +356,6 @@ class FresnelTransformPropagator(WavefieldPropagator):
         """
         ratio_y, ratio_x = parameters.get_sampling_ratios()
         return 1 / ratio_y, 1 / ratio_x
-
-    @staticmethod
-    def get_undersampled_axes(
-        parameters: WavefieldPropagatorParameters, rtol: float = PROPAGATOR_SAMPLING_RTOL
-    ) -> dict[str, float]:
-        """Axes (``"y"``, ``"x"``) whose sampling number is below ``1 - rtol``, mapped to the
-        sampling number; see :meth:`get_sampling_numbers`."""
-        numbers = zip(("y", "x"), FresnelTransformPropagator.get_sampling_numbers(parameters))
-        return {axis: number for axis, number in numbers if number < 1 - rtol}
 
     def __init__(self, parameters: WavefieldPropagatorParameters) -> None:
         super().__init__()
