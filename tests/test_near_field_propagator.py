@@ -11,6 +11,7 @@ import pytest
 
 import ptychi.api as api
 from ptychi.api.task import PtychographyTask
+from ptychi.forward_models import format_sampling_numbers
 from ptychi.propagate import (
     AngularSpectrumPropagator,
     FresnelTransformPropagator,
@@ -46,11 +47,12 @@ def make_task(pixel_size_m, wave_size, propagator=PROPAGATORS.UNSELECTED,
     options.data_options.wavelength_m = WAVELENGTH_M
     options.data_options.free_space_propagation_distance_m = distance_m
     options.object_options.pixel_size_m = pixel_size_m
+    height, width = (wave_size, wave_size) if np.ndim(wave_size) == 0 else wave_size
     return PtychographyTask(
         options,
         diffraction_data=np.ones((2, N, N)),
-        object_data=np.ones((1, wave_size + 8, wave_size + 8), dtype=complex),
-        probe_data=np.ones((1, 1, wave_size, wave_size), dtype=complex),
+        object_data=np.ones((1, height + 8, width + 8), dtype=complex),
+        probe_data=np.ones((1, 1, height, width), dtype=complex),
         probe_position_x_px=np.array([-1.0, 1.0]),
         probe_position_y_px=np.array([-1.0, 1.0]),
     )
@@ -101,20 +103,57 @@ def test_explicit_choice_logs_the_pitch_and_warns_when_undersampled(caplog):
     assert "is UNSELECTED" not in caplog.text
     assert "FRESNEL_TRANSFORM on a 32 x 32 wave grid" in caplog.text
     assert "implies a detector pitch of 1e-06 m" in caplog.text
-    assert "FRESNEL_TRANSFORM is undersampled on the 32 x 32 wave grid" in caplog.text
     # S = 32 * (0.5 um)**2 / (lambda z) = 1.25 / FACTOR.
-    assert "simulated detector pitch q = 5e-07 m, is 0.625 but must be at least 1" in (
-        caplog.text
-    )
-    assert "farther than N * q / 2 from the center wraps around" in caplog.text
+    assert (
+        "The FRESNEL_TRANSFORM sampling number S = N * q**2 / (wavelength * abs(distance)), "
+        "with the simulated detector pitch q = 5e-07 m, is below 1 on the 32 x 32 wave grid: "
+        "0.625 along both axes."
+    ) in caplog.text
+    assert (
+        "Along an axis where S is below 1, the Fresnel input quadratic phase is undersampled "
+        "farther than N * q / 2 from the center, and light can wrap around to the opposite "
+        "side of the simulated detector, depending on where the illumination lies and how "
+        "far it spreads."
+    ) in caplog.text
 
     # get_suggested_wave_grid_size gives 52 here; angular spectrum is sampled on it.
     caplog.clear()
     with caplog.at_level(logging.DEBUG, logger="ptychi.forward_models"):
         make_task(ANGULAR_SPECTRUM_PIXEL_M, 52, PROPAGATORS.ANGULAR_SPECTRUM)
     assert "implies a detector pitch of 1e-06 m" in caplog.text
-    assert "simulated detector pitch q = 5e-07 m, is 1.016." in caplog.text
+    assert "simulated detector pitch q = 5e-07 m, is 1.016 along both axes." in caplog.text
     assert "undersampled" not in caplog.text
+
+
+def test_undersampling_warning_names_the_axis_and_the_undersampled_part(caplog):
+    """At the angular-spectrum pixel size, a 32 x 52 grid is undersampled along y only."""
+    with caplog.at_level(logging.WARNING, logger="ptychi.forward_models"):
+        make_task(ANGULAR_SPECTRUM_PIXEL_M, (32, 52), PROPAGATORS.ANGULAR_SPECTRUM)
+    # S = N * (0.5 um)**2 / (lambda z) is 0.625 along y and 1.016 along x.
+    assert (
+        "The ANGULAR_SPECTRUM sampling number S = N * q**2 / (wavelength * abs(distance)), "
+        "with the simulated detector pitch q = 5e-07 m, is below 1 on the 32 x 52 wave grid: "
+        "0.625 along y. Along an axis where S is below 1, the angular-spectrum transfer "
+        "function is undersampled above the spatial frequency S / (2 * q), and light can "
+        "wrap around"
+    ) in caplog.text
+
+
+@pytest.mark.parametrize(
+    "numbers,text",
+    [
+        ({"y": 0.625, "x": 0.625}, "0.625 along both axes"),
+        ({"y": 0.625, "x": 1.015625}, "0.625 along y and 1.016 along x"),
+        ({"x": 0.5}, "0.5 along x"),
+        # Below 1 beyond the sampling tolerance, though 1 to four significant digits.
+        ({"y": 0.99999}, "0.99999 along y"),
+        ({"y": 0.9999989, "x": 0.9999989}, "0.999999 along both axes"),
+        # At or above 1, four significant digits.
+        ({"y": 1.0000004}, "1 along y"),
+    ],
+)
+def test_sampling_numbers_below_1_print_below_1(numbers, text):
+    assert format_sampling_numbers(numbers) == text
 
 
 def test_far_field_rejects_an_explicit_choice():

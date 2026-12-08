@@ -15,6 +15,8 @@ from ptychi.api.enums import NearFieldPropagators
 from ptychi.api.options.workflow import ProgressiveResolutionWorkflowOptions
 from ptychi.api.task import PtychographyTask
 from ptychi.forward_models import (
+    describe_near_field_undersampling,
+    format_sampling_numbers,
     get_implicit_near_field_propagator_warning,
     resolve_near_field_propagator,
 )
@@ -247,7 +249,8 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
                     )
 
     def _check_fresnel_transform_sampling(self) -> None:
-        """Warn once, before any level runs, about undersampled Fresnel-transform levels.
+        """Warn once, before any level runs, about Fresnel-transform levels with a sampling
+        number below 1.
 
         A Fresnel-transform level crops the detector, which keeps the detector pitch and the
         real-space window, so its pixel size grows with the downsampling factor f and its
@@ -259,29 +262,27 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
         """
         if self._near_field_propagator != NearFieldPropagators.FRESNEL_TRANSFORM:
             return
-        coarse_factors = [
-            self._get_downsampling_factor(i_level)
-            for i_level in range(self.workflow_options.num_resolution_levels - 1)
-        ]
-        undersampled = [
-            factor for factor in coarse_factors
-            if FresnelTransformPropagator.get_undersampled_axes(
+        undersampled = {}
+        for i_level in range(self.workflow_options.num_resolution_levels - 1):
+            factor = self._get_downsampling_factor(i_level)
+            axes = FresnelTransformPropagator.get_undersampled_axes(
                 self._get_propagator_parameters(factor)
             )
-        ]
+            if axes:
+                undersampled[factor] = axes
         if not undersampled:
             return
-        sampling_number = min(
-            FresnelTransformPropagator.get_sampling_numbers(self._get_propagator_parameters(1))
+        levels = "; ".join(
+            f"{format_sampling_numbers(axes)} at downsampling factor {factor}"
+            for factor, axes in undersampled.items()
         )
         logger.warning(
-            "The FRESNEL_TRANSFORM levels with downsampling factors "
-            f"{', '.join(str(factor) for factor in undersampled)} are undersampled. Each level "
-            "crops the detector, which keeps the simulated detector pitch q and divides the "
-            "sampling number S = N * q**2 / (wavelength * abs(distance)) by the factor f, and S "
-            f"is {sampling_number:.3g} at full resolution. At those levels, exit-wave content "
-            "farther than N * q / (2 * f) from the center wraps around. Use fewer levels, or a "
-            "larger wave grid with a smaller pixel size (see "
+            "The FRESNEL_TRANSFORM sampling number S = N * q**2 / (wavelength * abs(distance)), "
+            "with the level's wave grid of N pixels and the simulated detector pitch q, is "
+            f"below 1 at coarse progressive-resolution levels: {levels}. Each level crops the "
+            "detector, which keeps q and divides S by the downsampling factor. "
+            f"{describe_near_field_undersampling(NearFieldPropagators.FRESNEL_TRANSFORM)} Use "
+            "fewer levels, or a larger wave grid with a smaller pixel size (see "
             "`ptychi.utils.get_suggested_wave_grid_size`)."
         )
 

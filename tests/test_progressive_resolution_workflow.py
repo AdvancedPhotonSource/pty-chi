@@ -592,8 +592,17 @@ def test_unselected_propagator_is_resolved_once_at_full_resolution(monkeypatch, 
     )
     messages = [record.getMessage() for record in caplog.records]
     assert sum("is UNSELECTED" in message for message in messages) == 1
-    assert sum("downsampling factors 4, 2 are undersampled" in message for message in messages) == 1
-    assert sum("S is 1.5 at full resolution" in message for message in messages) == 1
+    # S = 1.5 at full resolution, divided by each factor.
+    sampling = [
+        message for message in messages
+        if "is below 1 at coarse progressive-resolution levels: 0.375 along both axes at "
+        "downsampling factor 4; 0.75 along both axes at downsampling factor 2." in message
+    ]
+    assert len(sampling) == 1
+    assert (
+        "the Fresnel input quadratic phase is undersampled farther than N * q / 2 from the "
+        "center, and light can wrap around" in sampling[0]
+    )
 
 
 @pytest.mark.parametrize(

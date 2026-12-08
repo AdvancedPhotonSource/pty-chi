@@ -80,12 +80,42 @@ def _format_lengths_m(lengths: tuple[float, float]) -> str:
     return f"{lengths[0]:.6g} m (y) x {lengths[1]:.6g} m (x)"
 
 
-def _format_sampling_numbers(numbers: dict[str, float]) -> str:
-    """Format per-axis sampling numbers, keyed by ``"y"`` and ``"x"``, as one value when
-    both axes are given and equal."""
+def _format_sampling_number(number: float) -> str:
+    """Format a sampling number to four significant digits, or more where needed to keep a
+    number below 1 from printing as 1."""
+    digits = 4
+    while number < 1 <= float(f"{number:.{digits}g}") and digits < 17:
+        digits += 1
+    return f"{number:.{digits}g}"
+
+
+def format_sampling_numbers(numbers: dict[str, float]) -> str:
+    """Format per-axis sampling numbers, keyed by ``"y"`` and ``"x"``, naming the axes."""
     if len(numbers) == 2 and numbers["y"] == numbers["x"]:
-        return f"{numbers['y']:.4g}"
-    return ", ".join(f"{number:.4g} ({axis})" for axis, number in numbers.items())
+        return f"{_format_sampling_number(numbers['y'])} along both axes"
+    return " and ".join(
+        f"{_format_sampling_number(number)} along {axis}" for axis, number in numbers.items()
+    )
+
+
+def describe_near_field_undersampling(propagator: NearFieldPropagators) -> str:
+    """Say what a sampling number below 1 undersamples for a near-field propagator, and what
+    may follow."""
+    if NearFieldPropagators(propagator) == NearFieldPropagators.ANGULAR_SPECTRUM:
+        undersampled = (
+            "the angular-spectrum transfer function is undersampled above the spatial "
+            "frequency S / (2 * q)"
+        )
+    else:
+        undersampled = (
+            "the Fresnel input quadratic phase is undersampled farther than N * q / 2 from "
+            "the center"
+        )
+    return (
+        f"Along an axis where S is below 1, {undersampled}, and light can wrap around to the "
+        "opposite side of the simulated detector, depending on where the illumination lies "
+        "and how far it spreads."
+    )
 
 
 def get_implicit_near_field_propagator_warning(
@@ -872,26 +902,21 @@ class PlanarPtychographyForwardModel(ForwardModel):
         pitch = get_implied_detector_pitch_m(parameters, propagator, factor)
         numbers = dict(zip("yx", propagator_class.get_sampling_numbers(parameters)))
         sampling_number = (
-            "the sampling number S = N * q**2 / (wavelength * abs(distance)), with the "
-            "simulated detector pitch q = "
-            f"{_format_lengths_m(propagator_class.get_output_pixel_size_m(parameters))},"
+            "S = N * q**2 / (wavelength * abs(distance)), with the simulated detector pitch "
+            f"q = {_format_lengths_m(propagator_class.get_output_pixel_size_m(parameters))},"
         )
         logger.debug(
             f"Near-field propagation uses {propagator.name} on a {grid} wave grid with pixel "
             f"size {_format_lengths_m(pixel_size)}; with `simulated_intensity_binning_factor` "
-            f"= {factor} this implies a detector pitch of {_format_lengths_m(pitch)}, and "
-            f"{sampling_number} is {_format_sampling_numbers(numbers)}."
+            f"= {factor} this implies a detector pitch of {_format_lengths_m(pitch)}, and the "
+            f"sampling number {sampling_number} is {format_sampling_numbers(numbers)}."
         )
         undersampled = propagator_class.get_undersampled_axes(parameters)
         if undersampled:
-            if propagator == NearFieldPropagators.ANGULAR_SPECTRUM:
-                consequence = "content above the spatial frequency S / (2 * q)"
-            else:
-                consequence = "content farther than N * q / 2 from the center"
             logger.warning(
-                f"{propagator.name} is undersampled on the {grid} wave grid: {sampling_number} "
-                f"is {_format_sampling_numbers(undersampled)} but must be at least 1. Below 1, "
-                f"exit-wave {consequence} wraps around. "
+                f"The {propagator.name} sampling number {sampling_number} is below 1 on the "
+                f"{grid} wave grid: {format_sampling_numbers(undersampled)}. "
+                f"{describe_near_field_undersampling(propagator)} "
                 "`ptychi.utils.get_suggested_wave_grid_size` gives the smallest wave grid "
                 "with S of at least 1 at the detector pitch."
             )
