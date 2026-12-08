@@ -233,7 +233,7 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
                 "object_data": self._resize_spatial_data(
                     self.object_data, object_target, output_offset=object_offset
                 ),
-                "probe_data": self._resize_spatial_data(
+                "probe_data": self._resize_probe(
                     self.probe_data, probe_target, output_offset=probe_offset
                 ),
                 "probe_position_x_px": self.probe_position_x_px / factor,
@@ -256,7 +256,7 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
                 input_offset=self._get_object_offset_px(previous_factor),
                 output_offset=object_offset,
             ),
-            "probe_data": self._resize_spatial_data(
+            "probe_data": self._resize_probe(
                 self._get_task_tensor(previous_task, "probe"),
                 probe_target,
                 input_offset=self._get_fresnel_transform_offset(previous_factor),
@@ -326,6 +326,27 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
             probe_aspect_ratio = options.object_options.pixel_size_aspect_ratio
         probe_height = probe_width / probe_aspect_ratio
         return offset_y * probe_height / object_height, offset_x * probe_width / object_width
+
+    def _resize_probe(
+        self,
+        probe: Tensor,
+        size: tuple[int, int],
+        input_offset: tuple[float, float] = (0.0, 0.0),
+        output_offset: tuple[float, float] = (0.0, 0.0),
+    ) -> Tensor:
+        """Resize probe modes and match the count scale of the level's diffraction data.
+
+        A far-field crop keeps the counts in each retained detector pixel. With an
+        orthonormal FFT, a uniform probe of amplitude a on P pixels gives P * |a|²
+        counts at DC. Scale the interpolated amplitude by sqrt(P_in / P_out) using
+        the actual, rounded grid sizes. Interpolation can still attenuate fine detail.
+        The offsets are those of :meth:`_resize_spatial_data`.
+        """
+        resized = self._resize_spatial_data(probe, size, input_offset, output_offset)
+        distance = self.task_options.data_options.free_space_propagation_distance_m
+        if not math.isfinite(distance) and probe.shape[-2:] != size:
+            resized.mul_(math.sqrt(math.prod(probe.shape[-2:]) / math.prod(size)))
+        return resized
 
     @staticmethod
     def _resize_spatial_data(
