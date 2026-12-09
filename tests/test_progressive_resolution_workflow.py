@@ -497,9 +497,9 @@ def test_level_propagator_parameters_match_the_forward_model(
     options.object_options.pixel_size_aspect_ratio = 1.25
     options.probe_options.pixel_size_m = probe_pixel_size_m
     options.probe_options.pixel_size_aspect_ratio = probe_aspect_ratio
-    assert options.probe_options.get_pixel_size_m(options.object_options) == pytest.approx(
-        probe_pixel_m
-    )
+    assert options.probe_options.get_pixel_size_m(
+        options.object_options.pixel_size_m, options.object_options.pixel_size_aspect_ratio
+    ) == pytest.approx(probe_pixel_m)
     workflow = ProgressiveResolutionWorkflow(
         options,
         workflow_options=api.ProgressiveResolutionWorkflowOptions(
@@ -519,6 +519,31 @@ def test_level_propagator_parameters_match_the_forward_model(
         assert forward_model._reported_propagator_parameters == (
             workflow._get_propagator_parameters(factor)
         )
+
+
+def test_unset_probe_pixel_size_follows_the_object_after_task_creation():
+    """With the probe pixel size unset, the forward model inherits the pixel size of the
+    task's object, which can change after the task is created, not the object options."""
+    options = _task_options()
+    options.object_options.pixel_size_m = 1e-6
+    options.object_options.pixel_size_aspect_ratio = 1.25
+    task = PtychographyTask(
+        options,
+        diffraction_data=torch.ones((2, 16, 16), device="cpu"),
+        object_data=torch.ones((1, 40, 40), dtype=torch.complex64, device="cpu"),
+        probe_data=torch.ones((1, 1, 16, 16), dtype=torch.complex64, device="cpu"),
+        probe_position_x_px=torch.tensor([-1.0, 1.0], device="cpu"),
+        probe_position_y_px=torch.tensor([-1.0, 1.0], device="cpu"),
+    )
+    forward_model = task.reconstructor.forward_model
+    assert options.probe_options.pixel_size_m is None
+
+    task.object.pixel_size_m = 2e-6
+
+    assert forward_model.probe_pixel_size_m == pytest.approx(2e-6)
+    assert forward_model.probe_pixel_height_m == pytest.approx(1.6e-6)
+    assert forward_model.probe_grid_object_shape == (40, 40)
+    assert not forward_model.resampling_enabled
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")

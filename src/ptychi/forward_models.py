@@ -433,7 +433,10 @@ class PlanarPtychographyForwardModel(ForwardModel):
 
     @property
     def probe_pixel_size_m(self) -> float:
-        return self.probe.options.get_pixel_size_m(self.object.options)[1]
+        # Inherit from the object itself, whose pixel size can change after task creation.
+        return self.probe.options.get_pixel_size_m(
+            self.object.pixel_size_m, self.object.options.pixel_size_aspect_ratio
+        )[1]
 
     @property
     def probe_pixel_size_aspect_ratio(self) -> float:
@@ -442,7 +445,9 @@ class PlanarPtychographyForwardModel(ForwardModel):
 
     @property
     def probe_pixel_height_m(self) -> float:
-        return self.probe.options.get_pixel_size_m(self.object.options)[0]
+        return self.probe.options.get_pixel_size_m(
+            self.object.pixel_size_m, self.object.options.pixel_size_aspect_ratio
+        )[0]
 
     @property
     def object_pixel_height_m(self) -> float:

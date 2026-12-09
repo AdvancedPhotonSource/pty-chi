@@ -177,7 +177,7 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
         # The level scales the probe and object pixel sizes by the factor, a power of 2, so
         # scaling the full-resolution pixel matches the level's forward model exactly.
         pixel_height_m, pixel_width_m = options.probe_options.get_pixel_size_m(
-            options.object_options
+            options.object_options.pixel_size_m, options.object_options.pixel_size_aspect_ratio
         )
         height_px, width_px = self._target_spatial_shape(self.probe_data, factor)
         return WavefieldPropagatorParameters.create_simple(
@@ -382,8 +382,11 @@ class ProgressiveResolutionWorkflow(BaseWorkflow):
             return 0.0, 0.0
         options = self.task_options
         object_width = options.object_options.pixel_size_m
-        object_height = object_width / options.object_options.pixel_size_aspect_ratio
-        probe_height, probe_width = options.probe_options.get_pixel_size_m(options.object_options)
+        object_aspect_ratio = options.object_options.pixel_size_aspect_ratio
+        object_height = object_width / object_aspect_ratio
+        probe_height, probe_width = options.probe_options.get_pixel_size_m(
+            object_width, object_aspect_ratio
+        )
         return offset_y * probe_height / object_height, offset_x * probe_width / object_width
 
     def _resize_probe(
