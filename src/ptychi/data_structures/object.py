@@ -630,17 +630,9 @@ class PlanarObject(Object):
             probe_int = probe.get_mode_and_opr_mode(mode=0, opr_mode=0)[None, ...].abs() ** 2
 
         if sampling is None:
-            probe_pixel_width = (
-                self.pixel_size_m
-                if probe.options.pixel_size_m is None
-                else probe.options.pixel_size_m
+            probe_pixel_height, probe_pixel_width = probe.options.get_pixel_size_m(
+                self.pixel_size_m, self.options.pixel_size_aspect_ratio
             )
-            probe_aspect_ratio = (
-                self.options.pixel_size_aspect_ratio
-                if probe.options.pixel_size_aspect_ratio is None
-                else probe.options.pixel_size_aspect_ratio
-            )
-            probe_pixel_height = probe_pixel_width / probe_aspect_ratio
             object_pixel_height = self.pixel_size_m / self.options.pixel_size_aspect_ratio
             physical_footprint_shape = (
                 max(1, round(probe_int.shape[-2] * probe_pixel_height / object_pixel_height)),

@@ -109,17 +109,9 @@ class ProbePositions(dsbase.ReconstructParameter):
             is done in batches to avoid memory issues. This can, but does not have to
             be the same as the batch size used for reconstruction.
         """
-        probe_pixel_width = (
-            object_.pixel_size_m
-            if probe.options.pixel_size_m is None
-            else probe.options.pixel_size_m
+        probe_pixel_height, probe_pixel_width = probe.options.get_pixel_size_m(
+            object_.pixel_size_m, object_.options.pixel_size_aspect_ratio
         )
-        probe_aspect_ratio = (
-            object_.options.pixel_size_aspect_ratio
-            if probe.options.pixel_size_aspect_ratio is None
-            else probe.options.pixel_size_aspect_ratio
-        )
-        probe_pixel_height = probe_pixel_width / probe_aspect_ratio
         object_pixel_height = (
             object_.pixel_size_m / object_.options.pixel_size_aspect_ratio
         )
