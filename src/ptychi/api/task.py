@@ -144,8 +144,8 @@ class PtychographyTask(Task):
     Input arrays are keyword-only. The mask and detector-response components
     must use the same pixel ordering as the input diffraction patterns.
 
-    Legacy option-held data fields remain supported with a deprecation warning.
-    Explicit data arguments take precedence over those fields.
+    Passing input arrays through options is deprecated and support will be removed
+    in 2.7.0. Explicit data arguments take precedence.
     """
 
     def __init__(
@@ -199,6 +199,7 @@ class PtychographyTask(Task):
     def check_options(self):
         self.options.check()
 
+    # TODO: Remove support for passing task data through Options in 2.7.0.
     def _resolve_task_data(
         self,
         *,
@@ -287,15 +288,16 @@ class PtychographyTask(Task):
             if option_value is not None:
                 warnings.warn(
                     f"`{option_path}` is deprecated and was ignored because "
-                    f"`{kwarg_name}` was supplied to `PtychographyTask`.",
+                    f"`{kwarg_name}` was supplied to `PtychographyTask`. "
+                    "Support for passing task data through options will be removed in 2.7.0.",
                     DeprecationWarning,
                     stacklevel=4,
                 )
             resolved_value = value
         elif option_value is not None:
             warnings.warn(
-                f"Passing task data via `{option_path}` is deprecated; pass "
-                f"`{kwarg_name}` to `PtychographyTask` instead.",
+                f"Passing task data via `{option_path}` is deprecated and support will be "
+                f"removed in 2.7.0. Pass `{kwarg_name}` to `PtychographyTask` instead.",
                 DeprecationWarning,
                 stacklevel=4,
             )
@@ -306,7 +308,7 @@ class PtychographyTask(Task):
         if required and resolved_value is None:
             raise ValueError(
                 f"`{kwarg_name}` is required. Passing it through `{option_path}` is "
-                "temporarily supported but deprecated."
+                "deprecated and support will be removed in 2.7.0."
             )
         return resolved_value
 

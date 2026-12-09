@@ -433,7 +433,7 @@ def test_deprecated_option_data_fallback_warns():
     options.probe_position_options.position_x_px = data["probe_position_x_px"]
     options.probe_position_options.position_y_px = data["probe_position_y_px"]
 
-    with pytest.warns(DeprecationWarning):
+    with pytest.warns(DeprecationWarning, match=r"Passing workflow data .*2\.7\.0"):
         workflow = ProgressiveResolutionWorkflow(
             options,
             workflow_options=api.ProgressiveResolutionWorkflowOptions(

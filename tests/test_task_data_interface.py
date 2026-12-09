@@ -66,7 +66,10 @@ def test_deprecated_option_data_fallback_warns():
         task = PtychographyTask(options)
 
     warning_messages = [str(w.message) for w in warnings_record]
-    assert any("options.data_options.data" in message for message in warning_messages)
+    assert any(
+        "options.data_options.data" in message and "2.7.0" in message
+        for message in warning_messages
+    )
     assert task.dataset.patterns.shape == (2, 4, 4)
 
 
@@ -83,7 +86,7 @@ def test_task_kwargs_take_precedence_over_deprecated_option_data():
         task = PtychographyTask(options, **data)
 
     warning_messages = [str(w.message) for w in warnings_record]
-    assert any("was ignored" in message for message in warning_messages)
+    assert any("was ignored" in message and "2.7.0" in message for message in warning_messages)
     assert torch.allclose(task.dataset.patterns.cpu(), data["diffraction_data"])
     assert torch.allclose(task.object.data.detach().cpu(), data["object_data"])
     assert torch.allclose(task.probe_positions.data.detach().cpu()[:, 1], data["probe_position_x_px"])
@@ -94,7 +97,7 @@ def test_explicit_none_valid_pixel_mask_overrides_deprecated_mask():
     data = _task_data()
     options.data_options.valid_pixel_mask = torch.zeros((4, 4), dtype=torch.bool)
 
-    with pytest.warns(DeprecationWarning, match="valid_pixel_mask.*ignored"):
+    with pytest.warns(DeprecationWarning, match=r"valid_pixel_mask.*ignored.*2\.7\.0"):
         task = PtychographyTask(options, **data, valid_pixel_mask=None)
 
     assert torch.equal(task.dataset.valid_pixel_mask.cpu(), torch.ones((4, 4), dtype=torch.bool))
