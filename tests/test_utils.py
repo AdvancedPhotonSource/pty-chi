@@ -199,7 +199,7 @@ class BaseTester:
         para = os.path.join(self.get_ci_input_data_dir(), name, 'ptychodus_para.hdf5')
         return dp, para
 
-    def setup_ptychi(self, cpu_only=False, gpu_indices=(0,)):
+    def setup_ptychi(self, cpu_only=False, gpu_indices=None):
         # Seed random inputs generated before the reconstruction task is built.
         torch.manual_seed(123)
         
@@ -207,7 +207,7 @@ class BaseTester:
         torch.set_default_dtype(torch.float32)
         set_default_complex_dtype(torch.complex64)
         
-        if not cpu_only:
+        if not cpu_only and gpu_indices is not None:
             os.environ['CUDA_VISIBLE_DEVICES'] = ','.join(map(str, gpu_indices))
 
     def load_data_ptychodus(self, diffraction_pattern_file, parameter_file, subtract_position_mean=False, additional_opr_modes=0, scale_probe_magnitude=True):

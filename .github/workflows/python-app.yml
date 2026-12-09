@@ -51,16 +51,20 @@ jobs:
     steps:
     - uses: actions/checkout@v3
 
-    - name: Fetch versioned test data
+    - &configure-dvc
+      name: Configure DVC reference remote
       env:
         PTYCHO_CI_DATA_URL: ${{ secrets.PTYCHO_CI_DATA_URL }}
         PTYCHO_CI_CACHE_DIR: ${{ vars.PTYCHO_CI_CACHE_DIR }}
       run: |
+        set -e
         : "${PTYCHO_CI_DATA_URL:?Set the PTYCHO_CI_DATA_URL repository secret}"
         PTYCHO_CI_CACHE_DIR="${PTYCHO_CI_CACHE_DIR:-$(dirname "$GITHUB_WORKSPACE")/.dvc-cache}"
         uv tool run --from 'dvc[ssh]==3.67.1' dvc cache dir --local "$PTYCHO_CI_CACHE_DIR"
         uv tool run --from 'dvc[ssh]==3.67.1' dvc remote add --local --force -d testdata "$PTYCHO_CI_DATA_URL"
-        uv tool run --from 'dvc[ssh]==3.67.1' dvc pull
+
+    - name: Fetch versioned test data
+      run: uv tool run --from 'dvc[ssh]==3.67.1' dvc pull
 
     - name: Create environment
       id: create_env
@@ -78,16 +82,63 @@ jobs:
         source .venv_pytest/bin/activate
         uv pip list
 
-    - name: Test with pytest
+    - name: Check e2e results and measure reconstruction wall time
+      id: e2e
+      run: |
+        set -e
+        source .venv_pytest/bin/activate
+        unset PTYCHO_CI_DATA_DIR
+        cd tests
+        uv run --active --locked --with torch==2.12.1 --with torchvision python -m pytest -s --high-tol -m e2e test_*_e2e.py \
+          --reconstruction-timing-output "$RUNNER_TEMP/reconstruction-timings.json"
+
+    - name: Run remaining tests
+      if: ${{ !cancelled() && (steps.e2e.outcome == 'success' || steps.e2e.outcome == 'failure') }}
       run: |
         source .venv_pytest/bin/activate
         echo $(which python)
         unset PTYCHO_CI_DATA_DIR
         cd tests
-        uv run --active --locked --with torch==2.12.1 --with torchvision pytest -s --high-tol --save-timing
+        uv run --active --locked --with torch==2.12.1 --with torchvision pytest -s --high-tol --save-timing -m 'not e2e'
 
     - name: Remove environment
       if: always()
       run: |
         source .venv_pytest/bin/deactivate
         rm -rf .venv_pytest
+
+    - name: Save reconstruction timings for comparison
+      run: |
+        set -e
+        timing_cache="$(dirname "$GITHUB_WORKSPACE")/.timing-cache"
+        mkdir -p -- "$timing_cache"
+        mv -- "$RUNNER_TEMP/reconstruction-timings.json" "$timing_cache/$GITHUB_RUN_ID.json"
+
+  reconstruction-timing:
+    name: Reconstruction timing
+    needs: linux-x86-gpu
+    runs-on: self-hosted
+    defaults:
+      run:
+        shell: bash -l {0}
+
+    steps:
+    - uses: actions/checkout@v3
+
+    - *configure-dvc
+
+    - name: Fetch the timing baseline
+      run: uv tool run --from 'dvc[ssh]==3.67.1' dvc pull tests/reference/timing_baseline.json.dvc
+
+    - name: Check reconstruction wall times
+      run: |
+        timing_file="$(dirname "$GITHUB_WORKSPACE")/.timing-cache/$GITHUB_RUN_ID.json"
+        if [ ! -f "$timing_file" ]; then
+          echo "Timing file is missing at $timing_file. Rerun both the GPU and timing jobs." >&2
+          exit 1
+        fi
+        python3 tests/compare_reconstruction_timings.py tests/reference/timing_baseline.json "$timing_file"
+
+    - name: Remove reconstruction timings
+      if: always()
+      run: rm -f -- "$(dirname "$GITHUB_WORKSPACE")/.timing-cache/$GITHUB_RUN_ID.json"
