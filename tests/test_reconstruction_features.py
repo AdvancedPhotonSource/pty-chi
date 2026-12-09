@@ -65,20 +65,54 @@ def test_detector_larger_than_probe_is_rejected():
         )
 
 
+def blur(sigma, images, coordinate_shifted=False):
+    model = SimpleNamespace(
+        diffraction_pattern_blur_sigma=sigma,
+        free_space_propagator=SimpleNamespace(is_coordinate_shifted=coordinate_shifted),
+    )
+    return PlanarPtychographyForwardModel.blur_diffraction_patterns(model, images)
+
+
 def test_detector_blur_has_normalized_gaussian_impulse_response():
     # sigma=.2 gives a 3x3 kernel, whose axis weights are [exp(-12.5),1,exp(-12.5)].
     impulse = torch.zeros((2, 7, 7))
     impulse[0, 3, 3] = 1
     impulse[1, 3, 3] = 2
-    actual = PlanarPtychographyForwardModel.blur_diffraction_patterns(
-        SimpleNamespace(diffraction_pattern_blur_sigma=0.2), impulse
-    )
+    actual = blur(0.2, impulse)
     q = 3.726653172078671e-6
     kernel = torch.tensor([[q * q, q, q * q], [q, 1.0, q], [q * q, q, q * q]]) / (1 + 2 * q) ** 2
     expected = torch.zeros_like(impulse)
     expected[0, 2:5, 2:5] = kernel
     expected[1, 2:5, 2:5] = 2 * kernel
     torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("shape", [(16, 16), (15, 17)])
+def test_far_field_detector_blur_acts_on_the_centered_pattern(shape):
+    # Corner-ordered patterns are blurred as the centered detector image.
+    images = torch.rand((2, *shape))
+    centered = blur(1.0, torch.fft.fftshift(images, dim=(-2, -1)))
+    expected = torch.fft.ifftshift(centered, dim=(-2, -1))
+    torch.testing.assert_close(blur(1.0, images, coordinate_shifted=True), expected)
+    # A zero-frequency impulse spreads symmetrically into the four corners.
+    impulse = torch.zeros((1, *shape))
+    impulse[0, 0, 0] = 1
+    out = blur(1.0, impulse, coordinate_shifted=True)[0]
+    torch.testing.assert_close(out[1, 0], out[-1, 0])
+    torch.testing.assert_close(out[0, 1], out[0, -1])
+    torch.testing.assert_close(out.sum(), torch.ones(()))
+
+
+@pytest.mark.parametrize("sigma", [0.5, 0.7, 1.5, 2.5])
+def test_detector_blur_accepts_sigmas_with_even_rounded_size(sigma):
+    # round(10 * sigma) + 1 is even for these sigmas.
+    impulse = torch.zeros((1, 41, 41))
+    impulse[0, 20, 20] = 1
+    out = blur(sigma, impulse)[0]
+    torch.testing.assert_close(out.sum(), torch.ones(()))
+    grid = torch.arange(41.0)
+    torch.testing.assert_close((out.sum(1) * grid).sum(), torch.tensor(20.0))
+    torch.testing.assert_close((out.sum(0) * grid).sum(), torch.tensor(20.0))
 
 
 @pytest.mark.parametrize("n_slices", [1, 3])

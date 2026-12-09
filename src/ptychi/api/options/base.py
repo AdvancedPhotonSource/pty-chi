@@ -1275,7 +1275,10 @@ class ForwardModelOptions(Options):
     
     diffraction_pattern_blur_sigma: Optional[float] = None
     """If not None, simulated diffraction patterns are blurred with a Gaussian kernel of
-    this sigma. This is useful to mitigate the effect of the detector's point spread function.
+    this sigma, in detector pixels. This is useful to mitigate the effect of the detector's
+    point spread function. The blur acts on the detector image, so far-field patterns are
+    blurred with the zero frequency at the center. The kernel is 2 * round(5 * sigma) + 1
+    pixels on a side, and the image edges are replicated.
     """
 
     simulated_intensity_binning_factor: int = PydanticField(default=1, ge=1)
