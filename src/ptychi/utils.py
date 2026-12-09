@@ -4,6 +4,7 @@
 from typing import Union, Literal, Callable, Optional, Sequence, TYPE_CHECKING
 import math
 import gc
+import operator
 
 import torch
 from torch import Tensor
@@ -27,6 +28,80 @@ def get_suggested_object_size(positions_px, probe_shape, extra=0):
     h = np.ceil(positions_px[:, 0].max() - positions_px[:, 0].min()) + probe_shape[0] + extra
     w = np.ceil(positions_px[:, 1].max() - positions_px[:, 1].min()) + probe_shape[1] + extra
     return (int(h), int(w))
+
+
+def get_suggested_wave_grid_size(
+    detector_shape: Sequence[int],
+    detector_pitch_m: Union[float, Sequence[float]],
+    wavelength_m: float,
+    propagation_distance_m: float,
+    binning_factor: int = 1,
+) -> tuple[int, int]:
+    """Return the smallest near-field wave grid, (height, width), that samples both
+    propagators at the detector pitch.
+
+    With ``simulated_intensity_binning_factor`` U, the simulated detector pitch along an
+    axis is ``q = p / U`` for the detector pitch ``p``. On a wave grid of ``N`` pixels,
+    angular spectrum gives that pitch with the pixel size ``q``, and the Fresnel transform
+    with ``wavelength * abs(z) / (N * q)``. Substituting either into its sampling condition
+    gives the same bound, ``N >= wavelength * abs(z) / q**2``: a sampling number
+    ``S = N * q**2 / (wavelength * abs(z))`` of at least 1. The returned size is, along
+    each axis, the smallest multiple of U that meets this bound and bins onto at least the
+    detector size. The bound allows the relative tolerance
+    :data:`ptychi.propagate.PROPAGATOR_SAMPLING_RTOL` of the forward model's sampling check,
+    so the returned grid passes it.
+
+    A larger grid also works. For the Fresnel transform, compute the pixel size from the
+    grid size actually used.
+
+    Parameters
+    ----------
+    detector_shape : Sequence[int]
+        The detector size in pixels, (height, width).
+    detector_pitch_m : float | Sequence[float]
+        The physical detector pixel pitch in meters, for both axes or as (y, x).
+    wavelength_m : float
+        The wavelength in meters.
+    propagation_distance_m : float
+        The free-space propagation distance in meters. Its sign is ignored.
+    binning_factor : int
+        The ``simulated_intensity_binning_factor``.
+
+    Returns
+    -------
+    tuple[int, int]
+        The suggested wave-grid size (height, width).
+    """
+    binning_factor = operator.index(binning_factor)
+    if binning_factor < 1:
+        raise ValueError(f"`binning_factor` must be at least 1, got {binning_factor}.")
+    detector_shape = tuple(operator.index(n) for n in detector_shape)
+    if len(detector_shape) != 2 or min(detector_shape) < 1:
+        raise ValueError(f"`detector_shape` must be two positive sizes, got {detector_shape}.")
+    pitches = (
+        (detector_pitch_m, detector_pitch_m) if np.ndim(detector_pitch_m) == 0
+        else tuple(detector_pitch_m)
+    )
+    if len(pitches) != 2 or not all(math.isfinite(p) and p > 0 for p in pitches):
+        raise ValueError(
+            f"`detector_pitch_m` must be positive and finite, got {detector_pitch_m}."
+        )
+    if not (math.isfinite(wavelength_m) and wavelength_m > 0):
+        raise ValueError(f"`wavelength_m` must be positive and finite, got {wavelength_m}.")
+    if not (math.isfinite(propagation_distance_m) and propagation_distance_m != 0):
+        raise ValueError(
+            "`propagation_distance_m` must be finite and nonzero, got "
+            f"{propagation_distance_m}."
+        )
+
+    size = []
+    for detector_size, pitch in zip(detector_shape, pitches):
+        min_wave_pixels = wavelength_m * abs(propagation_distance_m) / (pitch / binning_factor) ** 2
+        min_bins = math.ceil(
+            min_wave_pixels / binning_factor * (1 - propagate.PROPAGATOR_SAMPLING_RTOL)
+        )
+        size.append(binning_factor * max(detector_size, min_bins))
+    return tuple(size)
 
 
 def rescale_probe(

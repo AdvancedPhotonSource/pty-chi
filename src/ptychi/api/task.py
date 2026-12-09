@@ -450,17 +450,9 @@ class PtychographyTask(Task):
         object_pixel_height = (
             object_pixel_width / self.object_options.pixel_size_aspect_ratio
         )
-        probe_pixel_width = (
-            object_pixel_width
-            if self.probe_options.pixel_size_m is None
-            else self.probe_options.pixel_size_m
+        probe_pixel_height, probe_pixel_width = self.probe_options.get_pixel_size_m(
+            object_pixel_width, self.object_options.pixel_size_aspect_ratio
         )
-        probe_aspect_ratio = (
-            self.object_options.pixel_size_aspect_ratio
-            if self.probe_options.pixel_size_aspect_ratio is None
-            else self.probe_options.pixel_size_aspect_ratio
-        )
-        probe_pixel_height = probe_pixel_width / probe_aspect_ratio
         probe_grid_shape = (
             max(1, round(obj_lateral_shape[0] * object_pixel_height / probe_pixel_height)),
             max(1, round(obj_lateral_shape[1] * object_pixel_width / probe_pixel_width)),

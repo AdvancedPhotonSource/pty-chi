@@ -84,36 +84,89 @@ simulates the detector-plane intensity at a ``U`` times finer pixel pitch than t
 detector's: the forward model sums each ``U x U`` block of the simulated intensity
 into one pixel before any detector cropping. PtychoShelves and fold_slice call this
 detector upsampling. For a detector with ``N`` pixels of pitch ``p`` along an axis,
-supply a probe of ``U * N`` pixels along that axis and leave the diffraction data at
-their measured size. The pixel size (``object_options.pixel_size_m``) depends on the
-propagator:
+supply a probe of at least ``U * N`` pixels along that axis, divisible by ``U``, and
+leave the diffraction data at their measured size. A larger probe grid is cropped to the
+detector after binning.
 
-- **Far field.** The pixel size is ``dx = lambda * abs(z) / (N * p)`` and the
-  real-space window is ``N * dx = lambda * abs(z) / p``. A probe that does not fit in
-  this window aliases. Binning keeps the pixel size ``dx`` and enlarges the
-  window ``U`` times, to ``U * N * dx``. When starting from a probe reconstructed
-  without binning, zero-pad it to ``U * N`` pixels (``ptychi.image_proc.central_pad``)
-  rather than interpolating it, which would magnify it.
-- **Near field, angular-spectrum propagation.** The angular spectrum keeps the sampling
-  between planes, so the simulated detector pitch equals the pixel size. Divide the
-  pixel size by ``U`` to simulate the detector at pitch ``p / U``. The pixel size is
-  then ``U`` times smaller over the same window; interpolate a probe from the original
-  grid onto the finer grid.
-- **Near field, Fresnel transform.** The simulated detector pitch is
-  ``lambda * abs(z) / (N_wave * dx)`` for a grid of ``N_wave`` pixels of size ``dx``.
-  Keeping the original pixel size on the ``U * N`` grid already gives the pitch
-  ``p / U``, so keep the pixel size. As in the far field, the window grows ``U`` times;
-  zero-pad a probe from the original grid.
+**Far field.** The pixel size (``object_options.pixel_size_m``) is
+``dx = lambda * abs(z) / (N * p)`` and the real-space window is
+``N * dx = lambda * abs(z) / p``. A probe that does not fit in this window aliases.
+Binning keeps the pixel size ``dx`` and enlarges the window ``U`` times, to
+``U * N * dx``. When starting from a probe reconstructed without binning, zero-pad it to
+``U * N`` pixels (``ptychi.image_proc.central_pad``) rather than interpolating it, which
+would magnify it.
 
-At a finite propagation distance, pty-chi uses the Fresnel transform when
-``dx ** 2 / (lambda * abs(z)) < 1 / N_wave`` along either axis, and the angular
-spectrum otherwise. Binning changes ``N_wave``, and with the angular spectrum also
-``dx``, so the binned grid can select a different propagator than the original
-one. Both rules select the propagator they assume only if
-``N * p ** 2 > U * lambda * abs(z)`` along each axis (equality suffices for the angular
-spectrum). Otherwise the binned grid selects the other propagator and simulates the
-wrong detector pitch, even if the same detector works without binning. Check
-``task.reconstructor.forward_model.free_space_propagator`` before reconstructing.
+**Near field.** Select the propagator with
+``reconstructor_options.forward_model_options.near_field_propagator``. Write
+``q = p / U`` for the simulated detector pitch, and ``N_wave`` and ``dx`` for the number
+and size of the wave-grid pixels along an axis:
+
+- ``ANGULAR_SPECTRUM`` keeps the sampling between planes, so the simulated detector
+  pitch is the pixel size. Set ``dx = q``. The real-space window is then the simulated
+  detector, ``N_wave * q``, which suits illumination that fills the detector.
+- ``FRESNEL_TRANSFORM`` simulates the detector at the pitch
+  ``lambda * abs(z) / (N_wave * dx)``. Set ``dx = lambda * abs(z) / (N_wave * q)``. The
+  real-space window is then ``lambda * abs(z) / q``, as in the far field, which suits a
+  probe that is compact relative to the detector.
+
+Both are correctly sampled when the sampling number
+``S = N_wave * q ** 2 / (lambda * abs(z))`` is at least 1. For the angular spectrum,
+this samples the transfer function at every spatial frequency the grid holds; for the
+Fresnel transform, it samples the input quadratic phase across the whole window, which
+is then no wider than the simulated detector. A grid of ``U * N`` pixels has
+``S = N * p ** 2 / (U * lambda * abs(z))``, so it suffices only if
+``N * p ** 2 >= U * lambda * abs(z)``; otherwise, use a larger grid. The forward model
+logs the detector pitch that the selected propagator implies, and ``S``, at the DEBUG
+level, for comparison with the detector calibration, and warns when ``S`` is below 1.
+
+Even when ``S >= 1``, light that propagates beyond the simulated detector can wrap around
+to the opposite side; a grid larger than ``U * N`` pixels leaves a margin for it, which
+is cropped after binning.
+
+Set up the grid from one of two starting points:
+
+1. **The detector pitch, from the experimental calibration.**
+   ``ptychi.utils.get_suggested_wave_grid_size`` returns the smallest grid that samples
+   both propagators. For square detector pixels::
+
+       from ptychi.utils import get_suggested_wave_grid_size
+
+       h, w = get_suggested_wave_grid_size(
+           detector_shape, detector_pitch_m, wavelength_m, distance_m, binning_factor=U
+       )
+       q = detector_pitch_m / U
+
+   Then set the pixel size for the chosen propagator. With ``ANGULAR_SPECTRUM``, the
+   pixels are square, of size ``q``::
+
+       options.object_options.pixel_size_m = q
+
+   With ``FRESNEL_TRANSFORM``, the pixel size along each axis follows from the grid size
+   along it, so a grid with ``h != w`` has rectangular pixels::
+
+       pixel_width_m = wavelength_m * abs(distance_m) / (w * q)
+       pixel_height_m = wavelength_m * abs(distance_m) / (h * q)
+       options.object_options.pixel_size_m = pixel_width_m
+       options.object_options.pixel_size_aspect_ratio = pixel_width_m / pixel_height_m
+
+   A larger grid also works; for the Fresnel transform, compute the pixel sizes from the
+   grid size actually used. Resample an initial probe to the pixel size and pad or crop
+   it to the grid.
+2. **A calibrated earlier reconstruction with the same detector geometry.** Its
+   propagator, pixel size ``dx0``, grid size ``N0`` and binning factor ``U0`` give the
+   detector pitch: ``p = U0 * dx0`` for the angular spectrum, and
+   ``p = U0 * lambda * abs(z) / (N0 * dx0)`` for the Fresnel transform. Continue as in 1.
+   With the angular spectrum, the pixel size ``p / U`` differs from ``dx0`` unless
+   ``U = U0``, so resample the probe. With the Fresnel transform, ``dx0`` gives the
+   detector pitch only on a grid of ``N0 * U / U0`` pixels, which must also meet the
+   bound above; on any other grid, resample the probe to the new pixel size.
+
+Leaving ``near_field_propagator`` UNSELECTED is deprecated. It selects the Fresnel
+transform when ``N_wave * dx ** 2 < lambda * abs(z)`` along either axis and the angular
+spectrum otherwise, and warns with the selection and the detector pitch it implies.
+Binning changes ``N_wave``, and with the angular spectrum also ``dx``, so the automatic
+selection can pick the propagator that the pixel size does not assume and simulate the
+wrong detector pitch.
 
 The blocks start at the first pixel of the propagator's output array. In the far
 field, that is the zero-frequency pixel of the internal FFT ordering, as in the

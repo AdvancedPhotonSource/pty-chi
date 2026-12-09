@@ -830,6 +830,24 @@ class ProbeOptions(ParameterOptions):
     A separate step size for eigenmode update.
     """
 
+    def get_pixel_size_m(
+        self, object_pixel_size_m: float, object_pixel_size_aspect_ratio: float
+    ) -> tuple[float, float]:
+        """Return the probe pixel (height, width) in meters.
+
+        ``pixel_size_m`` and ``pixel_size_aspect_ratio`` are inherited independently from
+        the object's pixel width and aspect ratio when they are ``None``. The caller supplies
+        the object's values: from ``ObjectOptions`` before a task exists, and from the
+        task's object afterward, whose ``pixel_size_m`` can change after the task is created.
+        """
+        width = object_pixel_size_m if self.pixel_size_m is None else self.pixel_size_m
+        aspect_ratio = (
+            object_pixel_size_aspect_ratio
+            if self.pixel_size_aspect_ratio is None
+            else self.pixel_size_aspect_ratio
+        )
+        return width / aspect_ratio, width
+
     def check(self, options: "task_options.PtychographyTaskOptions"):
         super().check(options)
         self.center_constraint.check(options)
@@ -1304,8 +1322,8 @@ class ForwardModelOptions(Options):
     intensity needs a pixel pitch U times finer than the detector's. With angular-spectrum
     propagation, which keeps the sampling between planes, divide the pixel size by U. With
     the Fresnel transform, keep the pixel size: the U times larger grid already gives the
-    finer detector pitch. Binning can change which of the two is selected; see the
-    initialization recommendations in the documentation.
+    finer detector pitch. Select the propagator with ``near_field_propagator``; see the
+    initialization recommendations in the documentation for the wave-grid size.
 
     Blocks start at the first pixel of the propagator's output array. In the far field
     that is the zero-frequency pixel of the internal (unshifted) FFT ordering, which
@@ -1314,6 +1332,44 @@ class ForwardModelOptions(Options):
     averaging conserves the photon count, so ``rescale_probe`` and ``probe_power`` keep
     their meaning.
     """
+
+    near_field_propagator: enums.NearFieldPropagators = enums.NearFieldPropagators.UNSELECTED
+    """Free-space propagator for a finite ``data_options.free_space_propagation_distance_m``.
+    Leave it UNSELECTED for far-field data. With N wave-grid pixels of size dx along an
+    axis and the ``simulated_intensity_binning_factor`` U:
+
+    - ANGULAR_SPECTRUM keeps the pixel size between planes, so after binning it implies
+      a detector pitch of ``U * dx``. Choose it when the pixel size is the detector pitch
+      divided by U.
+    - FRESNEL_TRANSFORM implies a detector pitch of ``U * wavelength * abs(z) / (N * dx)``
+      after binning. Choose it when the pixel size is
+      ``U * wavelength * abs(z) / (N * detector pitch)``.
+
+    For a new setup, angular spectrum suits illumination that fills the detector, and the
+    Fresnel transform a probe that is compact relative to the detector. Both are correctly
+    sampled when the sampling number ``S = N * q**2 / (wavelength * abs(z))`` is at least
+    1, where ``q`` is the simulated detector pitch (the implied detector pitch divided by
+    U). The forward model logs the implied detector pitch and S at the DEBUG level and
+    warns when S is below 1 along either axis.
+    :func:`ptychi.utils.get_suggested_wave_grid_size` gives the smallest wave grid with
+    S of at least 1 at a given detector pitch.
+
+    UNSELECTED in the near field is deprecated: it selects the Fresnel transform when
+    ``N * dx**2 < wavelength * abs(z)`` along either axis and the angular spectrum
+    otherwise, and warns with the selection and the detector pitch it implies.
+    """
+
+    def check(self, options: "task_options.PtychographyTaskOptions"):
+        super().check(options)
+        if (
+            self.near_field_propagator != enums.NearFieldPropagators.UNSELECTED
+            and not np.isfinite(options.data_options.free_space_propagation_distance_m)
+        ):
+            raise ValueError(
+                "`reconstructor_options.forward_model_options.near_field_propagator` applies "
+                "only at a finite `data_options.free_space_propagation_distance_m`. Leave it "
+                "UNSELECTED for far-field data."
+            )
 
 
 @dataclass

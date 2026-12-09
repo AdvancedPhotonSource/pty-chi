@@ -83,10 +83,12 @@ probe from the previous task, scales the reconstructed probe positions, and
 copies the OPR mode weights. The final task therefore uses the full-resolution
 data and the original object pixel size.
 
-For far-field data, each retained detector pixel keeps its measured counts.
-When resizing the probe between grids with ``P_in`` and ``P_out`` spatial pixels,
-the workflow multiplies its interpolated amplitude by ``sqrt(P_in / P_out)``
-to account for the normalization of the Fourier transform.
+For far-field data, and for near-field data with the Fresnel transform, each
+retained detector pixel keeps its measured counts (see
+`Far-field and near-field data`_). When resizing the probe between grids with
+``P_in`` and ``P_out`` spatial pixels, the workflow multiplies its interpolated
+amplitude by ``sqrt(P_in / P_out)`` to account for the normalization of the
+transform.
 
 
 Basic usage
@@ -139,12 +141,43 @@ Far-field and near-field data
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The workflow chooses how to reduce measured data from
-``task_options.data_options.free_space_propagation_distance_m``:
+``task_options.data_options.free_space_propagation_distance_m`` and, at a finite
+distance, the near-field propagator:
 
 * An infinite distance selects far-field ptychography. Diffraction patterns
   are reduced by cropping the low-frequency region in reciprocal space.
-* A finite distance selects near-field ptychography. Measured intensity is
-  real-space data, so it is resized in the same way as the object and probe.
+* With angular-spectrum propagation, the simulated detector pitch is the pixel
+  size, so the measured intensity is resized in the same way as the object and
+  probe.
+* With the Fresnel transform, the detector pitch is tied to the real-space window,
+  as in the far field, so the measured intensity is cropped about the detector
+  center and keeps its pitch. At each coarse level the object and probe are shifted
+  by a fraction of a pixel, so that the detector center sees the same point as at
+  full resolution, and the next level undoes the shift. Cropping divides the
+  sampling number ``S = N * q ** 2 / (lambda * abs(z))``, with ``q`` the simulated
+  detector pitch, by the downsampling factor, so a coarse level is correctly
+  sampled only while the factor is at most ``S`` at full resolution. Before the
+  first level, the workflow warns about levels beyond that.
+
+A coarse Fresnel-transform level must predict its cropped patterns on the
+full-resolution detector pixels. Before the first level, the workflow therefore
+raises an error for a level where
+
+* the downsampling factor ``f`` does not divide a probe dimension, since the
+  rounded wave grid would span a different window and simulate a different
+  detector pitch; or
+* with ``simulated_intensity_binning_factor`` ``U`` of 2 or more, the probe bins
+  to an odd number of pixels along an axis, since the optical axis would then
+  fall at a different point of the central detector pixel than at full
+  resolution.
+
+Probe dimensions divisible by ``f`` without binning, or by ``2 * U * f`` with
+binning, where ``f`` is the factor of the coarsest level, satisfy both.
+
+Every level uses the propagator set in
+``task_options.reconstructor_options.forward_model_options.near_field_propagator``.
+If it is UNSELECTED (deprecated), the workflow resolves it once with the
+full-resolution geometry and uses the result at every level.
 
 For far-field data, set ``task_options.data_options.fft_shift`` according to
 the layout of the supplied diffraction patterns. Set it to ``True`` when the
@@ -155,8 +188,8 @@ For near-field data, this option should normally be ``False`` because the
 measured intensity is already in real space.
 
 When a validity mask is provided, the workflow crops it together with
-far-field diffraction data. For near-field data it uses nearest-neighbor
-resizing so that the mask remains boolean.
+far-field and Fresnel-transform data. With angular-spectrum propagation it uses
+nearest-neighbor resizing so that the mask remains boolean.
 
 
 Accessing results from each level
