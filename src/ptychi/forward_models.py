@@ -365,7 +365,6 @@ class PlanarPtychographyForwardModel(ForwardModel):
             "preconditioner": {},
             "positions": {},
         }
-        self._resampling_geometry_key = None
         self._resampling_geometry = None
 
         self.wavelength_m = wavelength_m
@@ -378,14 +377,12 @@ class PlanarPtychographyForwardModel(ForwardModel):
         self.subpixel_shift_all_probe_modes = subpixel_shift_all_probe_modes
         self.pad_for_shift = pad_for_shift
         
-        # Build free space propagator.
         self.free_space_propagator = None
         self.build_free_space_propagator()
-
-        # Build in-object (multislice) propagator.
         self.in_object_propagator = None
         self.in_object_prop_params = None
         self.build_in_object_propagator()
+        self._resampling_geometry_key = self._current_geometry_key()
 
         # Intermediate variables. Only used if retain_intermediate is True.
         self.intermediate_variables = self.PlanarPtychographyIntermediateVariables()
@@ -432,33 +429,12 @@ class PlanarPtychographyForwardModel(ForwardModel):
         self._apply_subpixel_shifts_on_probe = value
 
     @property
-    def probe_pixel_size_m(self) -> float:
-        # Inherit from the object itself, whose pixel size can change after task creation.
-        return self.probe.options.get_pixel_size_m(
-            self.object.pixel_size_m, self.object.options.pixel_size_aspect_ratio
-        )[1]
-
-    @property
-    def probe_pixel_size_aspect_ratio(self) -> float:
-        value = self.probe.options.pixel_size_aspect_ratio
-        return self.object.options.pixel_size_aspect_ratio if value is None else value
-
-    @property
-    def probe_pixel_height_m(self) -> float:
-        return self.probe.options.get_pixel_size_m(
-            self.object.pixel_size_m, self.object.options.pixel_size_aspect_ratio
-        )[0]
-
-    @property
-    def object_pixel_height_m(self) -> float:
-        return self.object.pixel_size_m / self.object.options.pixel_size_aspect_ratio
-
-    @property
     def probe_grid_object_shape(self) -> tuple[int, int]:
         native_h, native_w = self.object.lateral_shape
+        probe_pixel_height, probe_pixel_width = self.probe.get_pixel_size_m(self.object)
         return (
-            max(1, round(native_h * self.object_pixel_height_m / self.probe_pixel_height_m)),
-            max(1, round(native_w * self.object.pixel_size_m / self.probe_pixel_size_m)),
+            max(1, round(native_h * self.object.pixel_height_m / probe_pixel_height)),
+            max(1, round(native_w * self.object.pixel_size_m / probe_pixel_width)),
         )
 
     @property
@@ -471,27 +447,27 @@ class PlanarPtychographyForwardModel(ForwardModel):
     def resampling_enabled(self) -> bool:
         # Pixel geometry, rather than rounded shape alone, defines the identity
         # fast path. This preserves exact legacy behavior for inherited grids.
-        return not (
-            self.probe_pixel_size_m == self.object.pixel_size_m
-            and self.probe_pixel_height_m == self.object_pixel_height_m
+        return self.probe.get_pixel_size_m(self.object) != (
+            self.object.pixel_height_m, self.object.pixel_size_m,
         )
 
     def _current_geometry_key(self):
         return (
             tuple(self.object.lateral_shape),
             self.probe_grid_object_shape,
+            self.object.pixel_height_m,
             self.object.pixel_size_m,
-            self.object.options.pixel_size_aspect_ratio,
-            self.probe_pixel_size_m,
-            self.probe_pixel_size_aspect_ratio,
+            self.probe.get_pixel_size_m(self.object),
             tuple(self.probe.get_spatial_shape()),
         )
 
     def clear_resampling_caches(self):
-        if hasattr(self, "_resampling_caches"):
-            for cache in self._resampling_caches.values():
-                cache.clear()
-        self._resampling_geometry_key = self._current_geometry_key()
+        for cache in self._resampling_caches.values():
+            cache.clear()
+
+        # Populate geometry metadata only for the grid used by the propagators.
+        if self._resampling_geometry_key != self._current_geometry_key():
+            return
         native_shape = tuple(self.object.lateral_shape)
         target_shape = self.probe_grid_object_shape
         source_slices = []
@@ -522,13 +498,13 @@ class PlanarPtychographyForwardModel(ForwardModel):
 
     def _ensure_current_geometry(self):
         geometry_key = self._current_geometry_key()
-        if self._resampling_geometry_key != geometry_key:
-            self.clear_resampling_caches()
-            # Propagators contain pixel-geometry-dependent state.
-            if hasattr(self, "free_space_propagator"):
+        if self._resampling_geometry is None or self._resampling_geometry_key != geometry_key:
+            # A workflow may change the geometry and move the model before its next forward pass.
+            with self.probe.tensor.data.device:
                 self.build_free_space_propagator()
-            if hasattr(self, "in_object_propagator"):
                 self.build_in_object_propagator()
+            self._resampling_geometry_key = geometry_key
+            self.clear_resampling_caches()
 
     def _apply(self, fn):
         result = super()._apply(fn)
@@ -854,12 +830,13 @@ class PlanarPtychographyForwardModel(ForwardModel):
     def build_in_object_propagator(self):
         if not self.object.is_multislice:
             return
+        pixel_height_m, pixel_width_m = self.probe.get_pixel_size_m(self.object)
         self.in_object_prop_params = WavefieldPropagatorParameters.create_simple(
             wavelength_m=self.wavelength_m,
             width_px=self.probe.shape[-1],
             height_px=self.probe.shape[-2],
-            pixel_width_m=self.probe_pixel_size_m,
-            pixel_height_m=self.probe_pixel_height_m,
+            pixel_width_m=pixel_width_m,
+            pixel_height_m=pixel_height_m,
             propagation_distance_m=self.object.slice_spacings.data[0],
         )
         self.in_object_propagator = AngularSpectrumPropagator(self.in_object_prop_params)
@@ -873,12 +850,13 @@ class PlanarPtychographyForwardModel(ForwardModel):
                 )
             self.free_space_propagator = FourierPropagator()
         else:
+            pixel_height_m, pixel_width_m = self.probe.get_pixel_size_m(self.object)
             params = WavefieldPropagatorParameters.create_simple(
                 wavelength_m=self.wavelength_m,
                 width_px=self.probe.shape[-1],
                 height_px=self.probe.shape[-2],
-                pixel_width_m=self.probe_pixel_size_m,
-                pixel_height_m=self.probe_pixel_height_m,
+                pixel_width_m=pixel_width_m,
+                pixel_height_m=pixel_height_m,
                 propagation_distance_m=self.free_space_propagation_distance_m,
             )
             # TODO: AngularSpectrumPropagator uses analytical transfer function. Using the FFT
@@ -1110,12 +1088,13 @@ class PlanarPtychographyForwardModel(ForwardModel):
         Tensor
             The wavefield propagated to the next slice.
         """
+        pixel_height_m, pixel_width_m = self.probe.get_pixel_size_m(self.object)
         self.in_object_prop_params = WavefieldPropagatorParameters.create_simple(
             wavelength_m=self.wavelength_m,
             width_px=self.probe.shape[-1],
             height_px=self.probe.shape[-2],
-            pixel_width_m=self.probe_pixel_size_m,
-            pixel_height_m=self.probe_pixel_height_m,
+            pixel_width_m=pixel_width_m,
+            pixel_height_m=pixel_height_m,
             propagation_distance_m=self.object.slice_spacings.data[slice_index],
         )
         self.in_object_propagator.update(self.in_object_prop_params)
@@ -1143,12 +1122,13 @@ class PlanarPtychographyForwardModel(ForwardModel):
         """
         if slice_index == 0:
             return psi
+        pixel_height_m, pixel_width_m = self.probe.get_pixel_size_m(self.object)
         self.in_object_prop_params = WavefieldPropagatorParameters.create_simple(
             wavelength_m=self.wavelength_m,
             width_px=self.probe.shape[-1],
             height_px=self.probe.shape[-2],
-            pixel_width_m=self.probe_pixel_size_m,
-            pixel_height_m=self.probe_pixel_height_m,
+            pixel_width_m=pixel_width_m,
+            pixel_height_m=pixel_height_m,
             propagation_distance_m=self.object.slice_spacings.data[slice_index - 1],
         )
         self.in_object_propagator.update(self.in_object_prop_params)

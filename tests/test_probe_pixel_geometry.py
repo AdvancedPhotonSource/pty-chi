@@ -132,8 +132,8 @@ def test_anisotropic_geometry_and_versioned_caches(monkeypatch):
 def test_inherited_probe_geometry_uses_identity_path():
     task = _small_task(api.EPIEOptions())
     forward_model = task.reconstructor.forward_model
-    task.probe.options.pixel_size_m = None
-    task.probe.options.pixel_size_aspect_ratio = None
+    task.probe.pixel_size_m = None
+    task.probe.pixel_size_aspect_ratio = None
     indices = torch.arange(task.probe_positions.n_scan_points)
 
     actual = forward_model.extract_object_patches(indices)

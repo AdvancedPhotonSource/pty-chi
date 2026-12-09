@@ -164,7 +164,7 @@ def test_selection_overrides_and_serialization():
     torch.testing.assert_close(
         sampling.positions, model.transform_positions(task.probe_positions.tensor, absolute=True)
     )
-    task.probe.options.pixel_size_m = 0.5e-6
+    task.probe.pixel_size_m = 0.5e-6
     assert model.resolved_shift_operator == api.ShiftOperators.PATCH
     assert model.get_object_sampling_parameters() is None
     model.shift_operator = api.ShiftOperators.FULL_OBJECT

@@ -833,12 +833,11 @@ class ProbeOptions(ParameterOptions):
     def get_pixel_size_m(
         self, object_pixel_size_m: float, object_pixel_size_aspect_ratio: float
     ) -> tuple[float, float]:
-        """Return the probe pixel (height, width) in meters.
+        """Return the configured probe pixel (height, width) in meters.
 
         ``pixel_size_m`` and ``pixel_size_aspect_ratio`` are inherited independently from
-        the object's pixel width and aspect ratio when they are ``None``. The caller supplies
-        the object's values: from ``ObjectOptions`` before a task exists, and from the
-        task's object afterward, whose ``pixel_size_m`` can change after the task is created.
+        the supplied object pixel width and aspect ratio when they are ``None``. For a
+        running task, use ``Probe.get_pixel_size_m`` to resolve the live geometry.
         """
         width = object_pixel_size_m if self.pixel_size_m is None else self.pixel_size_m
         aspect_ratio = (

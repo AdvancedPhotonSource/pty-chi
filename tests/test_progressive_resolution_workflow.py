@@ -521,10 +521,34 @@ def test_level_propagator_parameters_match_the_forward_model(
         )
 
 
-def test_unset_probe_pixel_size_follows_the_object_after_task_creation():
-    """With the probe pixel size unset, the forward model inherits the pixel size of the
-    task's object, which can change after the task is created, not the object options."""
-    options = _task_options()
+@pytest.mark.parametrize(
+    "probe_width,probe_aspect_ratio,probe_pixel_size,object_grid_shape,probe_footprint",
+    [
+        (None, None, (1e-6, 2e-6), (40, 40), (16, 16)),
+        (1e-6, None, (0.5e-6, 1e-6), (80, 80), (8, 8)),
+        (None, 1.0, (2e-6, 2e-6), (20, 40), (32, 16)),
+        (1e-6, 1.0, (1e-6, 1e-6), (40, 80), (16, 8)),
+        (1.99e-6, None, (0.995e-6, 1.99e-6), (40, 40), (16, 16)),
+    ],
+    ids=["inherited", "width_only", "aspect_ratio_only", "both", "same_rounded_shape"],
+)
+@pytest.mark.parametrize(
+    "default_device,transfer_to_cpu",
+    [
+        pytest.param(api.Devices.CPU, False, id="in_place"),
+        pytest.param(api.Devices.CPU, True, id="clear_on_cpu"),
+        pytest.param(
+            api.Devices.GPU, True, id="offload_from_gpu",
+            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required"),
+        ),
+    ],
+)
+def test_live_pixel_geometry_after_task_creation(
+    probe_width, probe_aspect_ratio, probe_pixel_size, object_grid_shape, probe_footprint,
+    default_device, transfer_to_cpu, numerical_cpu,
+):
+    options = _near_field_options(api.NearFieldPropagators.ANGULAR_SPECTRUM)
+    options.reconstructor_options.default_device = default_device
     options.object_options.pixel_size_m = 1e-6
     options.object_options.pixel_size_aspect_ratio = 1.25
     task = PtychographyTask(
@@ -536,14 +560,32 @@ def test_unset_probe_pixel_size_follows_the_object_after_task_creation():
         probe_position_y_px=torch.tensor([-1.0, 1.0], device="cpu"),
     )
     forward_model = task.reconstructor.forward_model
-    assert options.probe_options.pixel_size_m is None
+    indices = torch.arange(2, device="cpu")
+    forward_model(indices)
+    initial_propagator = forward_model.free_space_propagator
 
     task.object.pixel_size_m = 2e-6
+    task.object.pixel_size_aspect_ratio = 2.0
+    task.probe.pixel_size_m = probe_width
+    task.probe.pixel_size_aspect_ratio = probe_aspect_ratio
+    if transfer_to_cpu:
+        task.set_large_tensor_device("cpu")
 
-    assert forward_model.probe_pixel_size_m == pytest.approx(2e-6)
-    assert forward_model.probe_pixel_height_m == pytest.approx(1.6e-6)
-    assert forward_model.probe_grid_object_shape == (40, 40)
-    assert not forward_model.resampling_enabled
+    assert task.object.options.pixel_size_m == 1e-6
+    assert task.object.options.pixel_size_aspect_ratio == 1.25
+    assert task.probe.options.pixel_size_m is None
+    assert task.probe.options.pixel_size_aspect_ratio is None
+    assert task.object.pixel_height_m == pytest.approx(1e-6)
+    assert task.probe.get_pixel_size_m(task.object) == pytest.approx(probe_pixel_size)
+    assert task.probe.get_shape_on_object_grid(task.object) == probe_footprint
+    assert forward_model.probe_grid_object_shape == object_grid_shape
+    assert forward_model.resampling_enabled == (probe_pixel_size != (1e-6, 2e-6))
+
+    prediction = forward_model(indices)
+    assert prediction.device.type == "cpu"
+    assert forward_model.free_space_propagator is not initial_propagator
+    parameters = forward_model._reported_propagator_parameters
+    assert (parameters.pixel_height_m, parameters.pixel_width_m) == pytest.approx(probe_pixel_size)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
