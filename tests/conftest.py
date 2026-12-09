@@ -1,6 +1,15 @@
-import pytest
+import json
 import os
+from pathlib import Path
+from time import perf_counter
+from unittest.mock import patch
+
+import pytest
+
 from ptychi.timing.io import get_timestamp_for_timing_files
+
+
+reconstruction_timings = pytest.StashKey[dict]()
 
 
 def pytest_addoption(parser):
@@ -20,11 +29,20 @@ def pytest_addoption(parser):
     parser.addoption(
         "--save-timing", action="store_true", help="Enable function timing and save results."
     )
+    parser.addoption(
+        "--reconstruction-timing-output",
+        type=Path,
+        help="Write e2e reconstruction wall times to this JSON file.",
+    )
 
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "local: mark test as local-only")
     config.addinivalue_line("markers", "e2e: complete reconstruction regression")
+    if config.getoption("--reconstruction-timing-output") is not None:
+        if config.getoption("--save-timing"):
+            raise pytest.UsageError("Reconstruction wall timing requires function profiling to be disabled.")
+        config.stash[reconstruction_timings] = {}
     # Save timestamps for timing file metadata
     timestamp, date_string, time_string = get_timestamp_for_timing_files()
     os.environ["TIMESTAMP"] = timestamp
@@ -45,6 +63,51 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(skip_local)
         elif "local" not in item.keywords and config.getoption("--local-only"):
             item.add_marker(skip_non_local)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item):
+    timings = item.config.stash.get(reconstruction_timings, None)
+    if timings is None or item.get_closest_marker("e2e") is None:
+        return (yield)
+
+    import torch
+
+    from ptychi.api.task import PtychographyTask
+    from ptychi.timing import timer_utils
+
+    run = PtychographyTask.run
+
+    def timed_run(task, *args, **kwargs):
+        if timer_utils.ENABLE_TIMING:
+            pytest.fail("Reconstruction wall timing requires function profiling to be disabled.")
+        if item.nodeid in timings:
+            pytest.fail("Expected one reconstruction run per timed e2e case.")
+
+        device = torch.get_default_device()
+        measurement = {"device": device.type}
+        if device.type == "cuda":
+            properties = torch.cuda.get_device_properties(device)
+            uuid = str(properties.uuid)
+            measurement["gpu_model"] = properties.name
+            measurement["gpu_uuid"] = f"GPU-{uuid.removeprefix('GPU-')}"
+            torch.cuda.synchronize(device)
+        start = perf_counter()
+        result = run(task, *args, **kwargs)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        measurement["seconds"] = perf_counter() - start
+        timings[item.nodeid] = measurement
+        return result
+
+    with patch.object(PtychographyTask, "run", timed_run):
+        return (yield)
+
+
+def pytest_sessionfinish(session, exitstatus):
+    output = session.config.getoption("--reconstruction-timing-output")
+    if output is not None and exitstatus == pytest.ExitCode.OK:
+        output.write_text(json.dumps({"cases": session.config.stash[reconstruction_timings]}, indent=2) + "\n")
 
 
 @pytest.fixture
