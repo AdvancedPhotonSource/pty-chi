@@ -1167,16 +1167,25 @@ class PlanarPtychographyForwardModel(ForwardModel):
             
     def blur_diffraction_patterns(self, y: Tensor, adjoint: bool = False) -> Tensor:
         """
-        Blur the diffraction patterns.
+        Blur the diffraction patterns as detector images, with the coordinate origin at
+        the center. Corner-ordered (far-field) patterns are shifted to the center, blurred
+        and shifted back. The shifts are permutations, so the adjoint has the same form.
         """
         if self.diffraction_pattern_blur_sigma is None:
             return y
+        sigma = self.diffraction_pattern_blur_sigma
+        shifted = self.free_space_propagator.is_coordinate_shifted
+        if shifted:
+            y = torch.fft.fftshift(y, dim=(-2, -1))
         y = ip.gaussian_filter(
-            y, 
-            sigma=self.diffraction_pattern_blur_sigma,
-            size=round(self.diffraction_pattern_blur_sigma * 10) + 1,
+            y,
+            sigma=sigma,
+            # Odd for every sigma; equals round(10 * sigma) + 1 whenever that is odd.
+            size=2 * round(5 * sigma) + 1,
             adjoint=adjoint,
         )
+        if shifted:
+            y = torch.fft.ifftshift(y, dim=(-2, -1))
         return y
 
     def apply_detector_response(self, y: Tensor) -> Tensor:
