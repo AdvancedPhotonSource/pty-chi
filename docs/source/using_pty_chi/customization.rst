@@ -177,7 +177,7 @@ process::
             self.reconstructor = AutodiffPtychographyReconstructor(
                 parameter_group=parameter_group,
                 dataset=self.dataset,
-                options=self.reconstructor_options,
+                options=self.options.reconstructor_options,
             )
             self.reconstructor.build()
 

@@ -37,6 +37,17 @@ def test_task_constructor_accepts_data_kwargs():
     assert torch.equal(task.dataset.valid_pixel_mask.cpu(), torch.ones((4, 4), dtype=torch.bool))
 
 
+def test_task_reads_reloaded_reconstructor_options(numerical_cpu):
+    options = _options()
+    options.reconstructor_options.default_dtype = api.Dtypes.FLOAT32
+    task = PtychographyTask(options, **_task_data())
+
+    task.options.load_from_dict({"reconstructor_options": {"default_dtype": api.Dtypes.FLOAT64}})
+    task.build_default_dtype()
+
+    assert torch.get_default_dtype() == torch.float64
+
+
 def test_task_constructor_rejects_unknown_keyword():
     with pytest.raises(TypeError, match="unexpected keyword argument 'detector_response_mpa'"):
         PtychographyTask(_options(), **_task_data(), detector_response_mpa=None)

@@ -164,12 +164,6 @@ class PtychographyTask(Task):
     ) -> None:
         super().__init__(options, *args, **kwargs)
         self.options = options
-        self.data_options = options.data_options
-        self.object_options = options.object_options
-        self.probe_options = options.probe_options
-        self.position_options = options.probe_position_options
-        self.opr_mode_weight_options = options.opr_mode_weight_options
-        self.reconstructor_options = options.reconstructor_options
 
         self.dataset = None
         self.object = None
@@ -220,7 +214,7 @@ class PtychographyTask(Task):
         return _PtychographyTaskData(
             diffraction_data=self._resolve_data_field(
                 value=diffraction_data,
-                option_owner=self.data_options,
+                option_owner=self.options.data_options,
                 option_field_name="data",
                 option_path="options.data_options.data",
                 kwarg_name="diffraction_data",
@@ -228,7 +222,7 @@ class PtychographyTask(Task):
             ),
             object_data=self._resolve_data_field(
                 value=object_data,
-                option_owner=self.object_options,
+                option_owner=self.options.object_options,
                 option_field_name="initial_guess",
                 option_path="options.object_options.initial_guess",
                 kwarg_name="object_data",
@@ -236,7 +230,7 @@ class PtychographyTask(Task):
             ),
             probe_data=self._resolve_data_field(
                 value=probe_data,
-                option_owner=self.probe_options,
+                option_owner=self.options.probe_options,
                 option_field_name="initial_guess",
                 option_path="options.probe_options.initial_guess",
                 kwarg_name="probe_data",
@@ -244,7 +238,7 @@ class PtychographyTask(Task):
             ),
             probe_position_x_px=self._resolve_data_field(
                 value=probe_position_x_px,
-                option_owner=self.position_options,
+                option_owner=self.options.probe_position_options,
                 option_field_name="position_x_px",
                 option_path="options.probe_position_options.position_x_px",
                 kwarg_name="probe_position_x_px",
@@ -252,7 +246,7 @@ class PtychographyTask(Task):
             ),
             probe_position_y_px=self._resolve_data_field(
                 value=probe_position_y_px,
-                option_owner=self.position_options,
+                option_owner=self.options.probe_position_options,
                 option_field_name="position_y_px",
                 option_path="options.probe_position_options.position_y_px",
                 kwarg_name="probe_position_y_px",
@@ -260,7 +254,7 @@ class PtychographyTask(Task):
             ),
             opr_mode_weights_data=self._resolve_data_field(
                 value=opr_mode_weights_data,
-                option_owner=self.opr_mode_weight_options,
+                option_owner=self.options.opr_mode_weight_options,
                 option_field_name="initial_weights",
                 option_path="options.opr_mode_weight_options.initial_weights",
                 kwarg_name="opr_mode_weights_data",
@@ -268,7 +262,7 @@ class PtychographyTask(Task):
             ),
             valid_pixel_mask=self._resolve_data_field(
                 value=valid_pixel_mask,
-                option_owner=self.data_options,
+                option_owner=self.options.data_options,
                 option_field_name="valid_pixel_mask",
                 option_path="options.data_options.valid_pixel_mask",
                 kwarg_name="valid_pixel_mask",
@@ -427,7 +421,7 @@ class PtychographyTask(Task):
                 "`opr_mode_weights_data.shape[0]` must match the number of probe positions "
                 f"({weights_shape[0]} != {n_positions})."
             )
-        if not self.opr_mode_weight_options.optimizable:
+        if not self.options.opr_mode_weight_options.optimizable:
             logging.warning(
                 "The default value of OPRModeWeightsOptions has been changed to False. "
                 "You have provided initial OPR weights, but optimizable is set to False. "
@@ -446,20 +440,19 @@ class PtychographyTask(Task):
         pos_x = self._as_numpy(position_x_px)
         obj_lateral_shape = object_shape[-2:]
         probe_lateral_shape = probe_shape[-2:]
-        object_pixel_width = self.object_options.pixel_size_m
-        object_pixel_height = (
-            object_pixel_width / self.object_options.pixel_size_aspect_ratio
-        )
-        probe_pixel_height, probe_pixel_width = self.probe_options.get_pixel_size_m(
-            object_pixel_width, self.object_options.pixel_size_aspect_ratio
+        object_options = self.options.object_options
+        object_pixel_width = object_options.pixel_size_m
+        object_pixel_height = object_pixel_width / object_options.pixel_size_aspect_ratio
+        probe_pixel_height, probe_pixel_width = self.options.probe_options.get_pixel_size_m(
+            object_pixel_width, object_options.pixel_size_aspect_ratio
         )
         probe_grid_shape = (
             max(1, round(obj_lateral_shape[0] * object_pixel_height / probe_pixel_height)),
             max(1, round(obj_lateral_shape[1] * object_pixel_width / probe_pixel_width)),
         )
         if ip.resolve_shift_operator(
-            self.reconstructor_options.forward_model_options.shift_operator,
-            self.data_options.free_space_propagation_distance_m,
+            self.options.reconstructor_options.forward_model_options.shift_operator,
+            self.options.data_options.free_space_propagation_distance_m,
             probe_grid_shape, probe_lateral_shape,
         ) == "full_object":
             return
@@ -477,7 +470,7 @@ class PtychographyTask(Task):
                 f"object maps to {list(probe_grid_shape)} probe-grid pixels."
             )
         if (
-            self.object_options.determine_position_origin_coords_by
+            object_options.determine_position_origin_coords_by
             == api.ObjectPosOriginCoordsMethods.SUPPORT
         ):
             native_center = np.array([np.round(x / 2) - 0.5 for x in obj_lateral_shape])
@@ -511,11 +504,15 @@ class PtychographyTask(Task):
         self.build_reconstructor()
 
     def build_random_seed(self):
-        if self.reconstructor_options.random_seed is not None:
-            torch.manual_seed(self.reconstructor_options.random_seed)
-            np.random.seed(self.reconstructor_options.random_seed)
-            random.seed(self.reconstructor_options.random_seed)
-        pmath.set_allow_nondeterministic_algorithms(self.reconstructor_options.allow_nondeterministic_algorithms)
+        reconstructor_options = self.options.reconstructor_options
+        seed = reconstructor_options.random_seed
+        if seed is not None:
+            torch.manual_seed(seed)
+            np.random.seed(seed)
+            random.seed(seed)
+        pmath.set_allow_nondeterministic_algorithms(
+            reconstructor_options.allow_nondeterministic_algorithms
+        )
 
     def build_default_device(self):
         accelerator_module = AcceleratorModuleWrapper.get_module()
@@ -555,38 +552,38 @@ class PtychographyTask(Task):
 
     def _get_default_device(self) -> str:
         accelerator_module = AcceleratorModuleWrapper.get_module()
-        if (
-            self.reconstructor_options.default_device == api.Devices.GPU
-            and not accelerator_module.is_available()
-        ):
+        default_device = self.options.reconstructor_options.default_device
+        if default_device == api.Devices.GPU and not accelerator_module.is_available():
             logger.warning(
                 "GPU default device was requested, but no accelerator is available. "
                 "Falling back to CPU."
             )
             return "cpu"
-        return maps.get_device_by_enum(self.reconstructor_options.default_device)
+        return maps.get_device_by_enum(default_device)
 
     def build_logger(self):
         if self.rank != 0:
             logger.setLevel(level=logging.ERROR)
 
     def build_default_dtype(self):
-        torch.set_default_dtype(maps.get_dtype_by_enum(self.reconstructor_options.default_dtype))
+        reconstructor_options = self.options.reconstructor_options
+        torch.set_default_dtype(maps.get_dtype_by_enum(reconstructor_options.default_dtype))
         utils.set_default_complex_dtype(
-            maps.get_complex_dtype_by_enum(self.reconstructor_options.default_dtype)
+            maps.get_complex_dtype_by_enum(reconstructor_options.default_dtype)
         )
         pmath.set_use_double_precision_for_fft(
-            self.reconstructor_options.use_double_precision_for_fft
+            reconstructor_options.use_double_precision_for_fft
         )
 
     def build_data(self):
-        if self.data_options.free_space_propagation_distance_m < np.inf and self.data_options.fft_shift:
+        data_options = self.options.data_options
+        if data_options.free_space_propagation_distance_m < np.inf and data_options.fft_shift:
             logger.warning(
                 "It seems that you are reconstructing near-field data with FFT-shifted diffraction data. "
                 "Is this intended? If not, set `data_options.fft_shift=False`."
             )
             
-        save_on_device = self.data_options.save_data_on_device
+        save_on_device = data_options.save_data_on_device
         if self.n_ranks > 1:
             if save_on_device:
                 logging.warning(
@@ -598,23 +595,24 @@ class PtychographyTask(Task):
 
         self.dataset = PtychographyDataset(
             self._task_data.diffraction_data,
-            wavelength_m=self.data_options.wavelength_m,
-            free_space_propagation_distance_m=self.data_options.free_space_propagation_distance_m,
-            fft_shift=self.data_options.fft_shift,
+            wavelength_m=data_options.wavelength_m,
+            free_space_propagation_distance_m=data_options.free_space_propagation_distance_m,
+            fft_shift=data_options.fft_shift,
             save_data_on_device=save_on_device,
             valid_pixel_mask=self._task_data.valid_pixel_mask,
         )
 
     def build_object(self):
         data = to_tensor(self._task_data.object_data)
+        object_options = self.options.object_options
         kwargs = {
             "data": data,
-            "options": self.object_options,
+            "options": object_options,
         }
         if (
-            isinstance(self.object_options, api.options.AutodiffPtychographyObjectOptions)
+            isinstance(object_options, api.options.AutodiffPtychographyObjectOptions)
         ) and (
-            self.object_options.experimental.deep_image_prior_options.enabled
+            object_options.experimental.deep_image_prior_options.enabled
         ):
             self.object = object.DIPPlanarObject(**kwargs)
         else:
@@ -622,20 +620,21 @@ class PtychographyTask(Task):
 
     def build_probe(self):
         data = to_tensor(self._task_data.probe_data)
+        probe_options = self.options.probe_options
         kwargs = {
             "data": data,
-            "options": self.probe_options,
+            "options": probe_options,
         }
         if (
-            isinstance(self.probe_options, api.options.AutodiffPtychographyProbeOptions)
+            isinstance(probe_options, api.options.AutodiffPtychographyProbeOptions)
         ) and (
-            self.probe_options.experimental.deep_image_prior_options.enabled
+            probe_options.experimental.deep_image_prior_options.enabled
         ):
             self.probe = probe.DIPProbe(**kwargs)
         elif (
-            isinstance(self.probe_options, api.options.PIEProbeOptions)
+            isinstance(probe_options, api.options.PIEProbeOptions)
         ) and (
-            self.probe_options.experimental.sdl_probe_options.enabled
+            probe_options.experimental.sdl_probe_options.enabled
         ):
             self.probe = probe.SynthesisDictLearnProbe(**kwargs)
         else:
@@ -645,7 +644,9 @@ class PtychographyTask(Task):
         pos_y = to_tensor(self._task_data.probe_position_y_px)
         pos_x = to_tensor(self._task_data.probe_position_x_px)
         data = torch.stack([pos_y, pos_x], dim=1)
-        self.probe_positions = probepos.ProbePositions(data=data, options=self.position_options)
+        self.probe_positions = probepos.ProbePositions(
+            data=data, options=self.options.probe_position_options
+        )
 
     def build_opr_mode_weights(self):
         if self._task_data.opr_mode_weights_data is None:
@@ -658,19 +659,21 @@ class PtychographyTask(Task):
                 self._shape(self._task_data.probe_position_x_px)[0], 1
             )
         self.opr_mode_weights = oprweights.OPRModeWeights(
-            data=initial_weights, options=self.opr_mode_weight_options
+            data=initial_weights, options=self.options.opr_mode_weight_options
         )
 
     def build_detector_response(self):
+        forward_model_options = self.options.reconstructor_options.forward_model_options
         self.detector_response = DetectorResponse(
             shape=self.dataset.patterns.shape[-2:],
             data=self._task_data.detector_response_map,
-            options=self.reconstructor_options.forward_model_options.detector_response_options,
-            fft_shift=self.data_options.fft_shift,
+            options=forward_model_options.detector_response_options,
+            fft_shift=self.options.data_options.fft_shift,
             valid_pixel_mask=self.dataset.valid_pixel_mask,
         )
 
     def build_reconstructor(self):
+        reconstructor_options = self.options.reconstructor_options
         par_group = paramgrp.PlanarPtychographyParameterGroup(
             object=self.object,
             probe=self.probe,
@@ -681,17 +684,17 @@ class PtychographyTask(Task):
 
         if self.n_ranks == 1:
             reconstructor_class = maps.get_reconstructor_by_enum(
-                self.reconstructor_options.get_reconstructor_type()
+                reconstructor_options.get_reconstructor_type()
             )
         else:
             reconstructor_class = maps.get_multiprocess_reconstructor_by_enum(
-                self.reconstructor_options.get_reconstructor_type()
+                reconstructor_options.get_reconstructor_type()
             )
 
         reconstructor_kwargs = {
             "parameter_group": par_group,
             "dataset": self.dataset,
-            "options": self.reconstructor_options,
+            "options": reconstructor_options,
         }
 
         self.reconstructor = cast(IterativeReconstructor, reconstructor_class(**reconstructor_kwargs))
@@ -878,12 +881,6 @@ class PtychographyTask(Task):
     
     def load_options_from_dict(self, d: dict) -> None:
         self.options.load_from_dict(d)
-        self.data_options = self.options.data_options
-        self.object_options = self.options.object_options
-        self.probe_options = self.options.probe_options
-        self.position_options = self.options.probe_position_options
-        self.opr_mode_weight_options = self.options.opr_mode_weight_options
-        self.reconstructor_options = self.options.reconstructor_options
 
     def __exit__(self, exc_type, exc_value, exc_tb):
         del self.object
