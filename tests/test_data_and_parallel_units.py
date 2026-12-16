@@ -86,8 +86,7 @@ def test_distributed_batch_partition_keeps_remainder_when_chunk_returns_fewer_ch
 
 @pytest.mark.parametrize("batching", [api.BatchingModes.RANDOM, api.BatchingModes.COMPACT])
 def test_distributed_lsqml_sums_per_position_and_averages_probe_gradients(batching):
-    # The object direction is already summed across ranks before its step sizes are solved
-    # (random/uniform) or is summed at epoch end (compact), so it must not be reduced here.
+    # Every batching mode sums the object direction before solving its step sizes.
     # Positions and OPR weights fill only each rank's own rows, so they are summed.
     recon = MultiprocessLSQMLReconstructor.__new__(MultiprocessLSQMLReconstructor)
     recon.current_epoch = 1

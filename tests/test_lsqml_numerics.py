@@ -199,21 +199,27 @@ def test_compact_accumulation_overlapping_patches_and_epoch_preconditioning(n_sl
 
 
 @pytest.mark.parametrize("batching", [api.BatchingModes.RANDOM, api.BatchingModes.COMPACT])
-def test_multiprocess_object_accumulation_reduction_policy(reconstructor, batching):
-    # Each minibatch's stitched direction is summed across ranks once, in compact batching too,
-    # so the step sizes see the overlapping positions held by other ranks.
+@pytest.mark.parametrize("resampling", [False, True])
+def test_multiprocess_object_accumulation_reduction_policy(reconstructor, batching, resampling):
     reconstructor.__class__ = MultiprocessLSQMLReconstructor
     reconstructor.options.batching_mode = batching
-    reconstructor.parameter_group.object.initialize_grad()
+    local = torch.tensor([[1 + 2j, 3], [4, 0]])
+    if resampling:
+        local = local.repeat(2, 2)
     reconstructor.forward_model = SimpleNamespace(
-        resampling_enabled=False,
-        place_object_patches_on_probe_grid=Mock(return_value=torch.tensor([[1 + 2j, 3]])),
+        resampling_enabled=resampling, probe_grid_object_shape=local.shape,
+        place_object_patches_on_probe_grid=Mock(return_value=local),
     )
+    reconstructor._initialize_object_gradient()
+    prior = torch.zeros_like(local[None])
+    if batching == api.BatchingModes.COMPACT:
+        prior.fill_(7)
+        reconstructor._record_object_slice_gradient(0, prior)
     reconstructor.sync_buffer = Mock(side_effect=lambda value, **kw: value * 2)
     actual = reconstructor._combine_object_patch_update_directions(
-        torch.ones((1, 1, 1, 2)), torch.zeros((1, 2))
+        torch.ones((1, 1, 1, 2)), torch.zeros((1, 2)), onto_accumulated=True
     )
-    torch.testing.assert_close(actual, 2 * torch.tensor([[[1 + 2j, 3]]]))
+    torch.testing.assert_close(actual, prior + 2 * local)
     assert reconstructor.sync_buffer.call_count == 1
 
 
