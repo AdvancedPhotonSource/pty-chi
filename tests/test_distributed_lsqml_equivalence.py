@@ -1,9 +1,7 @@
 """Compare one LSQML epoch on CPU Gloo ranks with a single-process reference.
 
-The initial unit-magnitude phase ramp and integer positions give equal position-correction
-denominators in the first minibatch. Separate object and probe step-size solves avoid
-rank-local damping in the joint solve. A single OPR mode tests the per-position intensity
-weights independently of eigenmode updates.
+Separate object and probe step-size solves isolate position, OPR and loss reductions
+from the rank-local damping of the joint solve.
 """
 
 import numpy as np
@@ -40,11 +38,11 @@ def make_problem():
     n_pos = pos_y.size
     return dict(
         diffraction_data=np.stack(data),
-        object_data=np.exp(1j * (0.3 * oy + 0.2 * ox))[None].astype(np.complex128),
-        probe_data=probe.astype(np.complex128),
+        object_data=(1 + 0.005 * ox) * np.exp(1j * (0.3 * oy + 0.2 * ox))[None],
+        probe_data=np.concatenate([probe, probe * xx / PROBE_SIZE]),
         probe_position_y_px=pos_y,
         probe_position_x_px=pos_x,
-        opr_mode_weights_data=np.ones((n_pos, 1)),
+        opr_mode_weights_data=np.column_stack([np.ones(n_pos), np.linspace(-0.2, 0.2, n_pos)]),
     )
 
 
@@ -53,11 +51,10 @@ def make_options(n_positions, batching):
     recon = options.reconstructor_options
     recon.default_device = api.Devices.CPU
     recon.default_dtype = api.Dtypes.FLOAT64
-    # Random: one minibatch. Uniform and compact: two minibatches, so later minibatches start
-    # from earlier updates (uniform) or the epoch-end object update combines directions
-    # accumulated over minibatches (compact).
+    # The last random batch has four positions, including singleton chunks on three ranks.
     recon.batching_mode = batching
-    recon.batch_size = n_positions if batching == api.BatchingModes.RANDOM else n_positions // 2 + 1
+    recon.batch_size = 15 if batching == api.BatchingModes.RANDOM else n_positions // 2 + 1
+    recon.exclude_measured_pixels_below = 0.5
     recon.random_seed = 0
     recon.allow_nondeterministic_algorithms = False
     recon.rescale_probe_intensity_in_first_epoch = False
@@ -76,7 +73,7 @@ def make_options(n_positions, batching):
 
 
 def run_one_epoch(batching):
-    """Return the updates of one epoch, and the parameters after it."""
+    """Return the parameter updates, final parameters, and displayed epoch loss."""
     problem = make_problem()
     task = PtychographyTask(make_options(len(problem["diffraction_data"]), batching), **problem)
 
@@ -84,21 +81,25 @@ def run_one_epoch(batching):
         return {
             "object": task.get_data_to_cpu("object", as_numpy=True),
             "probe": task.get_data_to_cpu("probe", as_numpy=True)[0],
+            "eigenmode": task.get_data_to_cpu("probe", as_numpy=True)[1],
             "positions": task.get_data_to_cpu("probe_positions", as_numpy=True),
             "weights": task.get_data_to_cpu("opr_mode_weights", as_numpy=True)[:, 0],
+            "eigenmode_weights": task.get_data_to_cpu("opr_mode_weights", as_numpy=True)[:, 1],
         }
 
     start = compared_state()
     task.run(1)
     end = compared_state()
-    return {name: end[name] - start[name] for name in end}, end
+    updates = {name: end[name] - start[name] for name in end}
+    return updates, end, task.reconstructor.loss_tracker.table["loss"].item()
 
 
 def check_distributed_epochs(rank, world_size, rendezvous, single_process_updates):
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size)
     try:
-        for batching, single in single_process_updates.items():
-            distributed, end = run_one_epoch(batching)
+        for batching, (single, single_loss) in single_process_updates.items():
+            distributed, end, loss = run_one_epoch(batching)
+            assert loss == pytest.approx(single_loss, rel=1e-8)
             rank_zero_end = [end if rank == 0 else None]
             dist.broadcast_object_list(rank_zero_end, src=0)
             for name, value in end.items():
@@ -107,10 +108,7 @@ def check_distributed_epochs(rank, world_size, rendezvous, single_process_update
                 reference_norm = np.linalg.norm(single[name])
                 assert reference_norm > 0, f"{case}: single-process update was zero"
                 rel = np.linalg.norm(distributed[name] - single[name]) / reference_norm
-                # Uniform batching updates the object between minibatches. Rank-local maxima
-                # in position correction then give 4% and 8% differences for 2 and 3 ranks.
-                tol = 0.15 if name == "positions" and batching == api.BatchingModes.UNIFORM else 1e-8
-                assert rel < tol, f"{case}: relative update difference {rel:.3g}"
+                assert rel < 1e-8, f"{case}: relative update difference {rel:.3g}"
     finally:
         dist.destroy_process_group()
 
@@ -122,7 +120,10 @@ def test_distributed_epoch_updates(numerical_cpu, monkeypatch, tmp_path, world_s
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
     batching_modes = (api.BatchingModes.RANDOM, api.BatchingModes.UNIFORM, api.BatchingModes.COMPACT)
-    single = {mode: run_one_epoch(mode)[0] for mode in batching_modes}
+    single = {}
+    for mode in batching_modes:
+        updates, _, loss = run_one_epoch(mode)
+        single[mode] = updates, loss
     mp.spawn(
         check_distributed_epochs,
         args=(world_size, (tmp_path / "gloo").as_uri(), single),
