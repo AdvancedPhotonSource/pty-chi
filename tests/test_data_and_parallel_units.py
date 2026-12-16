@@ -15,10 +15,28 @@ from ptychi.reconstructors.ad_general import AutodiffReconstructor
 from ptychi.reconstructors.base import (
     AnalyticalIterativePtychographyReconstructor,
     IterativeReconstructor,
+    LossTracker,
 )
 from ptychi.reconstructors.lsqml import LSQMLReconstructor, MultiprocessLSQMLReconstructor
 
 pytestmark = pytest.mark.usefixtures("numerical_cpu")
+
+
+def test_distributed_loss_averages_global_minibatches_with_empty_masks(monkeypatch):
+    tracker = LossTracker(metric_function=torch.nn.MSELoss())
+    # Peer squared-error sums and valid-pixel counts for three successive minibatches.
+    peer = iter([(25, 1), (25, 2), (0, 0)])
+
+    def all_reduce(totals, op):
+        assert op == dist.ReduceOp.SUM
+        totals.add_(totals.new_tensor(next(peer)))
+
+    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+    for valid_predictions in ([2.0, 2.0], [], []):
+        pred = torch.tensor(valid_predictions)
+        tracker.update_batch_loss_with_metric_function(pred, torch.zeros_like(pred), distributed=True)
+    tracker.conclude_epoch()
+    assert tracker.table["loss"].item() == pytest.approx((33 / 3 + 25 / 2 + 0) / 3)
 
 
 @pytest.mark.parametrize("save_on_device", [False, True])
