@@ -5,6 +5,7 @@ from typing import Union, TYPE_CHECKING, Optional
 import logging
 
 import torch
+import torch.distributed as dist
 from torch import Tensor
 
 import ptychi.data_structures.base as dsbase
@@ -17,6 +18,15 @@ if TYPE_CHECKING:
     from ptychi.data_structures.probe import Probe
 
 logger = logging.getLogger(__name__)
+
+
+def _mean_over_positions(values: Tensor, global_batch_size: int | None) -> Tensor:
+    """Average over dimension zero. A global size indicates rank-local rows."""
+    if global_batch_size is None:
+        return values.mean(dim=0)
+    total = values.sum(dim=0)
+    dist.all_reduce(total)
+    return total / global_batch_size
 
 
 class OPRModeWeights(dsbase.ReconstructParameter):
@@ -150,6 +160,7 @@ class OPRModeWeights(dsbase.ReconstructParameter):
         current_epoch: int,
         probe_mode_index: Optional[int] = None,
         apply_updates: bool = True,
+        global_indices: Tensor | None = None,
     ):
         """Update the OPR mode weights and eigenmodes of the probe.
 
@@ -159,6 +170,8 @@ class OPRModeWeights(dsbase.ReconstructParameter):
             If True, the data of the probe and OPR weights are modified with the
             update vectors. Otherwise, the update vectors will be saved in the
             ``grad`` attribute of the probe and OPR weight objects.
+        global_indices : Tensor, optional
+            Indices of the whole minibatch when each rank processes a subset.
         """
         # TODO: OPR updates are calculated using chi with uniquely shifted probes, 
         # probe without shift, and probe updates that are adjoint-shifted. This is
@@ -181,6 +194,7 @@ class OPRModeWeights(dsbase.ReconstructParameter):
                 obj_patches, 
                 current_epoch,
                 apply_updates=apply_updates,
+                global_indices=global_indices,
             )
 
         if self.intensity_variation_optimization_enabled(current_epoch):
@@ -209,6 +223,7 @@ class OPRModeWeights(dsbase.ReconstructParameter):
         obj_patches: Tensor,
         current_epoch: int,
         apply_updates: bool = True,
+        global_indices: Tensor | None = None,
     ):
         """
         Update the eigenmodes of the first incoherent mode of the probe, and update the OPR mode weights.
@@ -222,11 +237,14 @@ class OPRModeWeights(dsbase.ReconstructParameter):
             If True, the data of the probe and OPR weights are modified with the
             update vectors. Otherwise, the update vectors will be saved in the
             ``grad`` attribute of the probe and OPR weight objects.
+        global_indices : Tensor, optional
+            Full minibatch in a distributed run. Its actual length sets the relaxation
+            and the corresponding replicated weights supply the eigenmode projection norm.
         """
         probe_data = probe.data
         weights_data = self.data
 
-        batch_size = len(delta_p_i)
+        batch_size = len(delta_p_i) if global_indices is None else len(global_indices)
         n_points_total = self.n_scan_points
 
         # If there is only one sample in the batch, `residue_update` would become 0
@@ -235,9 +253,6 @@ class OPRModeWeights(dsbase.ReconstructParameter):
             return
 
         # FIXME: reduced relax_u/v by a factor of 10 for stability, but PtychoShelves works without this.
-        # TODO: Is min(0.1, batch_size / n_points_total) still necessary? In multi-process LSQML,
-        # `batch_size` is the current rank's chunk of the minibatch, so relax_u depends on the number
-        # of ranks (0.1 on 1 GPU but 0.033 on 4 GPUs for a minibatch of 63 out of 486 positions).
         relax_u = min(0.1, batch_size / n_points_total) * probe.options.eigenmode_update_relaxation
         relax_v = self.options.update_relaxation
         # Shape of delta_p_i:       (batch_size, n_probe_modes, h, w)
@@ -250,7 +265,7 @@ class OPRModeWeights(dsbase.ReconstructParameter):
         for i_opr_mode in range(1, probe.n_opr_modes):
             # Just take the first incoherent mode.
             eigenmode_i = probe.get_mode_and_opr_mode(mode=0, opr_mode=i_opr_mode)
-            weights_i = self.get_weights(indices)[:, i_opr_mode]
+            weights_i = weights_data[indices, i_opr_mode]
             eigenmode_i, weights_i = self._calculate_updated_first_eigenmode_and_weight(
                 residue_update,
                 eigenmode_i,
@@ -261,6 +276,9 @@ class OPRModeWeights(dsbase.ReconstructParameter):
                 chi,
                 update_eigenmode=probe.optimization_enabled(current_epoch),
                 update_weights=self.eigenmode_weight_optimization_enabled(current_epoch),
+                global_weights=(
+                    weights_data[global_indices, i_opr_mode] if global_indices is not None else None
+                ),
             )
 
             # Project residue on this eigenmode, then subtract it.
@@ -294,6 +312,7 @@ class OPRModeWeights(dsbase.ReconstructParameter):
         chi: Tensor,
         update_eigenmode=True,
         update_weights=True,
+        global_weights: Tensor | None = None,
     ):
         # Shape of residue_update:          (batch_size, h, w)
         # Shape of eigenmode_i:             (h, w)
@@ -301,17 +320,15 @@ class OPRModeWeights(dsbase.ReconstructParameter):
 
         obj_patches = obj_patches[:, 0]
 
-        # Update eigenmode.
-        # Shape of proj:                    (batch_size, h, w)
-        # FIXME: What happens when weights is zero!?
-        proj = ((residue_update.conj() * eigenmode_i).real + weights_i[:, None, None]) / pmath.norm(
-            weights_i
-        ) ** 2
-
+        global_batch_size = None if global_weights is None else len(global_weights)
         if update_eigenmode:
-            # Shape of eigenmode_update:        (h, w)
-            eigenmode_update = torch.mean(
-                residue_update * torch.mean(proj, dim=(-2, -1), keepdim=True), dim=0
+            # The replicated weights supply the whole minibatch norm. Combine the
+            # position contributions before normalizing the shared mode direction.
+            # FIXME: What happens when weights is zero!?
+            norm_sq = pmath.norm(weights_i if global_weights is None else global_weights) ** 2
+            proj = ((residue_update.conj() * eigenmode_i).real + weights_i[:, None, None]) / norm_sq
+            eigenmode_update = _mean_over_positions(
+                residue_update * torch.mean(proj, dim=(-2, -1), keepdim=True), global_batch_size
             )
             update_norm = pmath.mnorm(eigenmode_update.view(-1))
             eps = torch.finfo(update_norm.dtype).eps
@@ -332,7 +349,7 @@ class OPRModeWeights(dsbase.ReconstructParameter):
             # Weight update needs to be clamped.
             denom = torch.mean((torch.abs(psi) ** 2), dim=(-2, -1))
             num = torch.mean((chi[:, 0, :, :] * psi.conj()).real, dim=(-2, -1))
-            weight_update = num / (denom + 0.1 * torch.mean(denom))
+            weight_update = num / (denom + 0.1 * _mean_over_positions(denom, global_batch_size))
             # weight_update = weight_update.clamp(max=10)
             weights_i = weights_i + relax_v * weight_update
 

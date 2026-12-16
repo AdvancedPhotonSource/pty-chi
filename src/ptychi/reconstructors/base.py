@@ -122,16 +122,26 @@ class LossTracker(MultiprocessMixin):
             self.update_batch_loss_with_metric_function(y_pred, y_true)
 
     def update_batch_loss_with_metric_function(
-        self, y_pred: torch.Tensor, y_true: torch.Tensor
+        self, y_pred: torch.Tensor, y_true: torch.Tensor, *, distributed: bool = False
     ) -> None:
-        if self.metric_function is None:
+        """Record one minibatch mean, weighting rank-local means by their pixel counts."""
+        count = y_true.numel()
+        if count == 0:
+            batch_loss = y_pred.new_zeros(())
+        elif self.metric_function is None:
             raise ValueError("update_batch_loss_with_metric_function requires a metric function.")
-        batch_loss = self.metric_function(y_pred, y_true)
-        batch_loss = to_numpy(batch_loss)
-        self.epoch_loss = self.epoch_loss + batch_loss
-        self.accumulated_num_batches = self.accumulated_num_batches + 1
+        else:
+            batch_loss = self.metric_function(y_pred, y_true)
+        if distributed:
+            # Reduce only the current minibatch. Every complete minibatch gets one
+            # entry in the epoch average, including an entirely masked batch (zero).
+            totals = batch_loss.new_tensor([0, count], dtype=torch.float64)
+            totals[0] = batch_loss.detach().to(totals.dtype) * count
+            totals = self.sync_buffer(totals, op=dist.ReduceOp.SUM)
+            batch_loss = totals[0] / totals[1].clamp_min(1)
+        self.update_batch_loss_with_value(batch_loss)
 
-    def update_batch_loss_with_value(self, loss: float) -> None:
+    def update_batch_loss_with_value(self, loss: float | Tensor) -> None:
         loss = to_numpy(loss)
         self.epoch_loss = self.epoch_loss + loss
         self.accumulated_num_batches = self.accumulated_num_batches + 1
@@ -151,16 +161,8 @@ class LossTracker(MultiprocessMixin):
 
     def to_csv(self, path: str) -> None:
         self.table.to_csv(path, index=False)
-        
-    def synchronize_accumulated_losses(self) -> None:
-        # TODO: This is a no-op: `sync_buffer` returns the reduced counts and they are discarded,
-        # so each rank reports the loss of its own positions only. Assigning them would not be
-        # enough: `epoch_loss` is not reduced, and this runs every minibatch, so the counts would
-        # be summed again each time.
-        self.sync_buffer(self.accumulated_num_batches, op=dist.ReduceOp.SUM)
-        self.sync_buffer(self.accumulated_num_reg_batches, op=dist.ReduceOp.SUM)
-        
-        
+
+
 class ReconstructorBufferManager(MultiprocessMixin):
     ops = {}
     
@@ -518,6 +520,7 @@ class IterativeReconstructor(Reconstructor):
 
 class IterativePtychographyReconstructor(IterativeReconstructor, PtychographyReconstructor):
     parameter_group: "pg.PtychographyParameterGroup"
+    partitions_minibatches = False
 
     def __init__(
         self,
@@ -547,11 +550,10 @@ class IterativePtychographyReconstructor(IterativeReconstructor, PtychographyRec
             exclude_measured_pixels_below=self.options.exclude_measured_pixels_below,
             y_true=y_true,
         )
-        if not mask.any():
-            self.loss_tracker.update_batch_loss_with_value(0.0)
-            return
         y_pred, y_true = y_pred[mask], y_true[mask]
-        self.loss_tracker.update_batch_loss_with_metric_function(y_pred, y_true)
+        self.loss_tracker.update_batch_loss_with_metric_function(
+            y_pred, y_true, distributed=self.partitions_minibatches
+        )
 
     def update_preconditioners(self):
         # Update preconditioner of the object only if:
