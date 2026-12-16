@@ -520,6 +520,9 @@ class IterativeReconstructor(Reconstructor):
 
 class IterativePtychographyReconstructor(IterativeReconstructor, PtychographyReconstructor):
     parameter_group: "pg.PtychographyParameterGroup"
+    # Subclasses set this to True when each rank processes a disjoint subset of
+    # a minibatch's scan positions. Batch-wide statistics must then combine
+    # contributions from all ranks.
     partitions_minibatches = False
 
     def __init__(
