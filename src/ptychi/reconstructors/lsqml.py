@@ -1851,22 +1851,36 @@ class MultiprocessLSQMLReconstructor(LSQMLReconstructor, MultiprocessMixin):
         else:
             self.compute_reconstruction_parameter_updates(y_pred, y_true, indices)
             self._synchronize_minibatch_step_sizes(full_indices, indices)
-            # Sync gradients.
-            self.parameter_group.synchronize_optimizable_parameter_gradients(
-                op=dist.ReduceOp.AVG,
-                names_to_exclude=["object"]
-            )
-            if self.options.batching_mode != enums.BatchingModes.COMPACT:
-                # Object gradient should always be summed because it is not batch-averaged.
-                self.parameter_group.synchronize_optimizable_parameter_gradients(
-                    op=dist.ReduceOp.SUM,
-                    names_to_include=["object"]
-                )
-            
+            self._synchronize_minibatch_gradients()
             self.apply_reconstruction_parameter_updates(full_indices)
 
         self.update_batch_loss(y_pred, y_true)
         self.loss_tracker.synchronize_accumulated_losses()
+
+    def _synchronize_minibatch_gradients(self) -> None:
+        """Reduce the update vectors so that every rank holds those of the whole minibatch.
+
+        - Probe positions and OPR mode weights have one row per scan position, and each rank
+          fills only the rows of its own positions. Summing assembles the minibatch; averaging
+          would divide every row by the number of ranks.
+        - The object is not reduced here. Its update direction was summed across ranks in
+          `_combine_object_patch_update_directions` before preconditioning, and the step sizes
+          were solved for that direction, so a second sum would scale the step by the number
+          of ranks.
+        - The other parameters are averaged. The probe's main-mode direction is already the
+          minibatch mean on every rank, which averaging leaves unchanged, and the OPR eigenmode
+          updates computed from each rank's positions are averaged.
+        """
+        group = self.parameter_group
+        per_position = [
+            p.name for p in (group.probe_positions, group.opr_mode_weights) if p is not None
+        ]
+        group.synchronize_optimizable_parameter_gradients(
+            op=dist.ReduceOp.SUM, names_to_include=per_position
+        )
+        group.synchronize_optimizable_parameter_gradients(
+            op=dist.ReduceOp.AVG, names_to_exclude=[group.object.name, *per_position]
+        )
 
     def _synchronize_minibatch_step_sizes(self, full_indices, indices) -> None:
         """Assemble per-position step sizes in the shared minibatch order."""
@@ -1911,15 +1925,12 @@ class MultiprocessLSQMLReconstructor(LSQMLReconstructor, MultiprocessMixin):
         delta_o_hat = self.forward_model.place_object_patches_on_probe_grid(
             positions, delta_o_patches, integer_mode=True
         )
-        
-        # Compact mode keeps a rank-local probe-grid accumulator. Its smaller
-        # native-grid adjoint is synchronized once at epoch end.
-        if self.options.batching_mode != enums.BatchingModes.COMPACT:
-            delta_o_hat = self.sync_buffer(
-                delta_o_hat,
-                op=dist.ReduceOp.SUM,
-            )
-        
+
+        # Sum every minibatch, in compact batching too: the step sizes solved from this
+        # direction need the contributions of overlapping positions held by other ranks.
+        # The compact accumulator then holds the same whole-epoch direction on every rank.
+        delta_o_hat = self.sync_buffer(delta_o_hat, op=dist.ReduceOp.SUM)
+
         delta_o_hat = delta_o_hat[None, ...]
         if onto_accumulated:
             if self.forward_model.resampling_enabled:
@@ -1932,13 +1943,6 @@ class MultiprocessLSQMLReconstructor(LSQMLReconstructor, MultiprocessMixin):
                 )
         return delta_o_hat
 
-    def _precondition_accumulated_object_update_direction(self):
-        delta_o_hat = super()._precondition_accumulated_object_update_direction()
-        if self.forward_model.resampling_enabled:
-            delta_o_hat = self.sync_buffer(delta_o_hat, op=dist.ReduceOp.SUM)
-        return delta_o_hat
-    
-    
     def _precondition_probe_update_direction(self, delta_p):
         """
         Eq. 25a of Odstrcil, 2018.
@@ -1970,12 +1974,7 @@ class MultiprocessLSQMLReconstructor(LSQMLReconstructor, MultiprocessMixin):
         return delta_p_hat
 
     def _apply_epoch_parameter_updates(self) -> None:
-        rescaling_probe = self.current_epoch == 0 and self.options.rescale_probe_intensity_in_first_epoch
-        if not rescaling_probe and self.options.batching_mode == enums.BatchingModes.COMPACT:
-            self.parameter_group.synchronize_optimizable_parameter_gradients(
-                op=dist.ReduceOp.SUM,
-                names_to_include=["object"]
-            )
+        # The compact object accumulator is already the same on every rank.
         super()._apply_epoch_parameter_updates()
         self.parameter_group.synchronize_optimizable_parameter_data(source_rank=0)
 

@@ -85,7 +85,10 @@ def test_distributed_batch_partition_keeps_remainder_when_chunk_returns_fewer_ch
 
 
 @pytest.mark.parametrize("batching", [api.BatchingModes.RANDOM, api.BatchingModes.COMPACT])
-def test_distributed_lsqml_sums_object_and_averages_other_gradients(batching):
+def test_distributed_lsqml_sums_per_position_and_averages_probe_gradients(batching):
+    # The object direction is already summed across ranks before its step sizes are solved
+    # (random/uniform) or is summed at epoch end (compact), so it must not be reduced here.
+    # Positions and OPR weights fill only each rank's own rows, so they are summed.
     recon = MultiprocessLSQMLReconstructor.__new__(MultiprocessLSQMLReconstructor)
     recon.current_epoch = 1
     recon.current_minibatch = 0
@@ -105,14 +108,16 @@ def test_distributed_lsqml_sums_object_and_averages_other_gradients(batching):
     recon.apply_reconstruction_parameter_updates = Mock()
     recon.reconstructor_buffers = Mock()
     recon.parameter_group = Mock()
+    recon.parameter_group.object.name = "object"
+    recon.parameter_group.probe_positions.name = "probe_positions"
+    recon.parameter_group.opr_mode_weights.name = "opr_weights"
     recon.loss_tracker = Mock()
     recon.run_minibatch([torch.tensor([0, 1, 2])], torch.tensor([[[1.0]], [[4.0]], [[9.0]]]))
     calls = recon.parameter_group.synchronize_optimizable_parameter_gradients.call_args_list
-    assert calls[0].kwargs == {"op": dist.ReduceOp.AVG, "names_to_exclude": ["object"]}
-    if batching == api.BatchingModes.RANDOM:
-        assert calls[1].kwargs == {"op": dist.ReduceOp.SUM, "names_to_include": ["object"]}
-    else:
-        assert len(calls) == 1
+    assert [c.kwargs for c in calls] == [
+        {"op": dist.ReduceOp.SUM, "names_to_include": ["probe_positions", "opr_weights"]},
+        {"op": dist.ReduceOp.AVG, "names_to_exclude": ["object", "probe_positions", "opr_weights"]},
+    ]
     full_indices = torch.tensor([0, 1, 2])
     torch.testing.assert_close(recon.indices[0], full_indices)
     torch.testing.assert_close(recon.apply_reconstruction_parameter_updates.call_args.args[0], full_indices)
@@ -164,10 +169,9 @@ def test_distributed_lsqml_broadcasts_before_inherited_and_registered_hooks(inte
 
     recon.run_post_epoch_hooks()
 
-    expected = [] if intensity_rescale else [
-        call.synchronize_optimizable_parameter_gradients(op=dist.ReduceOp.SUM, names_to_include=["object"]),
-    ]
-    assert operations.mock_calls == expected + [
+    # The compact object accumulator is already identical on every rank, so no gradient
+    # reduction precedes the epoch update.
+    assert operations.mock_calls == [
         call.update(),
         call.synchronize_optimizable_parameter_data(source_rank=0),
         call.hooks(),

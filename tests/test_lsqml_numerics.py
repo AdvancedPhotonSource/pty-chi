@@ -200,6 +200,8 @@ def test_compact_accumulation_overlapping_patches_and_epoch_preconditioning(n_sl
 
 @pytest.mark.parametrize("batching", [api.BatchingModes.RANDOM, api.BatchingModes.COMPACT])
 def test_multiprocess_object_accumulation_reduction_policy(reconstructor, batching):
+    # Each minibatch's stitched direction is summed across ranks once, in compact batching too,
+    # so the step sizes see the overlapping positions held by other ranks.
     reconstructor.__class__ = MultiprocessLSQMLReconstructor
     reconstructor.options.batching_mode = batching
     reconstructor.parameter_group.object.initialize_grad()
@@ -211,9 +213,8 @@ def test_multiprocess_object_accumulation_reduction_policy(reconstructor, batchi
     actual = reconstructor._combine_object_patch_update_directions(
         torch.ones((1, 1, 1, 2)), torch.zeros((1, 2))
     )
-    multiplier = 1 if batching == api.BatchingModes.COMPACT else 2
-    torch.testing.assert_close(actual, multiplier * torch.tensor([[[1 + 2j, 3]]]))
-    assert reconstructor.sync_buffer.call_count == (batching != api.BatchingModes.COMPACT)
+    torch.testing.assert_close(actual, 2 * torch.tensor([[[1 + 2j, 3]]]))
+    assert reconstructor.sync_buffer.call_count == 1
 
 
 def test_gaussian_reciprocal_step_matches_amplitude_projection(reconstructor, monkeypatch):

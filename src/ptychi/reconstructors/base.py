@@ -153,6 +153,10 @@ class LossTracker(MultiprocessMixin):
         self.table.to_csv(path, index=False)
         
     def synchronize_accumulated_losses(self) -> None:
+        # TODO: This is a no-op: `sync_buffer` returns the reduced counts and they are discarded,
+        # so each rank reports the loss of its own positions only. Assigning them would not be
+        # enough: `epoch_loss` is not reduced, and this runs every minibatch, so the counts would
+        # be summed again each time.
         self.sync_buffer(self.accumulated_num_batches, op=dist.ReduceOp.SUM)
         self.sync_buffer(self.accumulated_num_reg_batches, op=dist.ReduceOp.SUM)
         
