@@ -1349,35 +1349,38 @@ class LSQMLReconstructor(AnalyticalIterativePtychographyReconstructor):
         # Add slice dimension.
         return delta_o_patches[:, None, :, :]
 
+    def _assemble_minibatch_object_direction(self, delta_o_patches, positions):
+        """Sum one slice's patch directions on a fresh 2D probe-grid buffer."""
+        return self.forward_model.place_object_patches_on_probe_grid(
+            positions, delta_o_patches[:, 0], integer_mode=True
+        )
+
     @timer()
     def _combine_object_patch_update_directions(
         self, delta_o_patches, positions, onto_accumulated=False, slice_index=0
     ):
         """
-        Combine the update directions of object patches into a buffer with the
-        same size as the whole object.
+        Combine the update directions of object patches on the probe grid.
+        Sum the current minibatch across ranks before adding the prior direction.
 
         Parameters
         ----------
         delta_o_patches : Tensor
             A (batch_size, 1, h, w) tensor giving the update direction for object patches.
+        positions : Tensor
+            Patch centers in (y, x) order, in object pixels relative to the object origin.
         onto_accumulated : bool
-            If True, add the update direction to the accumulated update direction stored in
-            `object.grad`. Otherwise, just return the update direction accumulated on an empty
-            buffer.
+            If True, add the prior direction for this slice, stored on the probe grid
+            when resampling or as the negative object gradient on matching grids.
+        slice_index : int
+            Object slice whose prior direction is used when accumulating.
 
         Returns
         -------
         Tensor
-            A (1, h, w) tensor giving the combined update direction for the whole object.
+            A (1, H, W) tensor with the spatial shape of the object on the probe grid.
         """
-        delta_o_patches = delta_o_patches[:, 0]
-
-        # Stitch all delta O patches on the object buffer
-        # Shape of delta_o_hat:  (h_whole, w_whole)
-        delta_o_hat = self.forward_model.place_object_patches_on_probe_grid(
-            positions, delta_o_patches, integer_mode=True
-        )
+        delta_o_hat = self._assemble_minibatch_object_direction(delta_o_patches, positions)
         delta_o_hat = delta_o_hat[None, ...]
         if onto_accumulated:
             if self.forward_model.resampling_enabled:
@@ -1895,53 +1898,9 @@ class MultiprocessLSQMLReconstructor(LSQMLReconstructor, MultiprocessMixin):
         object_steps[full_indices] = step_sizes[:, :-1]
         probe_steps[full_indices] = step_sizes[:, -1]
 
-    def _combine_object_patch_update_directions(
-        self, delta_o_patches, positions, onto_accumulated=False, slice_index=0
-    ):
-        """
-        Combine the update directions of object patches into a buffer with the
-        same size as the whole object.
-        
-        This method overrides the parent method to synchronize buffer across ranks.
-
-        Parameters
-        ----------
-        delta_o_patches : Tensor
-            A (batch_size, 1, h, w) tensor giving the update direction for object patches.
-        onto_accumulated : bool
-            If True, add the update direction to the accumulated update direction stored in
-            `object.grad`. Otherwise, just return the update direction accumulated on an empty
-            buffer.
-
-        Returns
-        -------
-        Tensor
-            A (1, h, w) tensor giving the combined update direction for the whole object.
-        """
-        delta_o_patches = delta_o_patches[:, 0]
-
-        # Stitch all delta O patches on the object buffer
-        # Shape of delta_o_hat:  (h_whole, w_whole)
-        delta_o_hat = self.forward_model.place_object_patches_on_probe_grid(
-            positions, delta_o_patches, integer_mode=True
-        )
-
-        # Sum every minibatch, in compact batching too: the step sizes solved from this
-        # direction need the contributions of overlapping positions held by other ranks.
-        # The compact accumulator then holds the same whole-epoch direction on every rank.
-        delta_o_hat = self.sync_buffer(delta_o_hat, op=dist.ReduceOp.SUM)
-
-        delta_o_hat = delta_o_hat[None, ...]
-        if onto_accumulated:
-            if self.forward_model.resampling_enabled:
-                delta_o_hat = delta_o_hat + self._object_gradient_probe_grid[
-                    slice_index : slice_index + 1
-                ]
-            else:
-                delta_o_hat = delta_o_hat + (
-                    -self.parameter_group.object.get_grad()[slice_index : slice_index + 1]
-                )
-        return delta_o_hat
+    def _assemble_minibatch_object_direction(self, delta_o_patches, positions):
+        local_direction = super()._assemble_minibatch_object_direction(delta_o_patches, positions)
+        return self.sync_buffer(local_direction, op=dist.ReduceOp.SUM)
 
     def _precondition_probe_update_direction(self, delta_p):
         """
