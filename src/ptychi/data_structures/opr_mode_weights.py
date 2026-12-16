@@ -235,6 +235,9 @@ class OPRModeWeights(dsbase.ReconstructParameter):
             return
 
         # FIXME: reduced relax_u/v by a factor of 10 for stability, but PtychoShelves works without this.
+        # TODO: Is min(0.1, batch_size / n_points_total) still necessary? In multi-process LSQML,
+        # `batch_size` is the current rank's chunk of the minibatch, so relax_u depends on the number
+        # of ranks (0.1 on 1 GPU but 0.033 on 4 GPUs for a minibatch of 63 out of 486 positions).
         relax_u = min(0.1, batch_size / n_points_total) * probe.options.eigenmode_update_relaxation
         relax_v = self.options.update_relaxation
         # Shape of delta_p_i:       (batch_size, n_probe_modes, h, w)

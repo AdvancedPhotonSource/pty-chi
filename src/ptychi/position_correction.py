@@ -159,6 +159,10 @@ class PositionCorrection:
             dody, dodx = ip.fourier_shift_gradient(obj_patches)
         elif self.options.differentiation_method == api.ImageGradientMethods.NEAREST:
             dody, dodx = ip.nearest_neighbor_gradient(obj_patches, "backward")
+        # TODO: The denominators are normalized by their maximum over the positions passed in.
+        # In multi-process LSQML these are only the current rank's positions, so the steps depend
+        # on the number of ranks (~1.24x larger on 4 GPUs than on 1 in a 486-position dataset).
+        # Reduce the maxima across ranks with `dist.ReduceOp.MAX` to match a single process.
         pdodx = dodx * probe
         dldx = (torch.real(pdodx.conj() * chi_m0)).sum(-1).sum(-1)
         denom_x = (pdodx.abs() ** 2).sum(-1).sum(-1)

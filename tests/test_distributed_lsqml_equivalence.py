@@ -1,5 +1,10 @@
-"""One LSQML epoch split over two NCCL ranks must give the updates of one rank, in random,
+"""One LSQML epoch split over mock ranks must give the updates of a single process, in random,
 uniform and compact batching.
+
+No process group or GPU is needed. `MockRanks` replaces the `torch.distributed` calls with
+in-process collectives and runs one task per rank, one rank at a time: a rank runs until its
+next collective, then hands over to the next rank, and the last rank to arrive computes the
+result for all of them.
 
 The problem is built so that every per-position quantity is independent of which positions
 share a rank: the initial object is a unit-magnitude phase ramp and the positions are integers,
@@ -9,26 +14,162 @@ and the probe has a single OPR mode whose intensity variation is optimized (each
 normalize its own eigenmode update, and the eigenmode-weight update damps with a batch mean).
 """
 
-import os
-import socket
+import copy
+import random
+import threading
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 import ptychi.api as api
-from ptychi.api.task import PtychographyTask
-
-pytestmark = pytest.mark.skipif(
-    torch.cuda.device_count() < 2, reason="two CUDA devices are required for NCCL"
-)
+from ptychi.api.task import PtychographyTask, logger as task_logger
 
 PROBE_SIZE = 32
 OBJECT_SIZE = 128
 GRID = np.arange(-24, 25, 8)
-LAUNCH_VARIABLES = ("RANK", "WORLD_SIZE", "LOCAL_RANK", "MASTER_ADDR", "MASTER_PORT")
+LAUNCH_VARIABLES = ("RANK", "WORLD_SIZE", "LOCAL_RANK", "GROUP_RANK", "ROLE_RANK", "LOCAL_WORLD_SIZE")
+
+
+class MockRanks:
+    """Run one function per mock rank, one rank at a time, with in-process collectives.
+
+    Each rank runs in its own thread, but only the rank holding the turn runs. At a collective,
+    a rank passes the turn to the next rank; the last rank computes the result into every rank's
+    tensor and passes the turn to rank 0, which continues to its next collective. Each rank keeps
+    its own random-number state, as separate processes would.
+    """
+
+    REDUCTIONS = {
+        dist.ReduceOp.SUM: lambda t: t.sum(0),
+        dist.ReduceOp.AVG: lambda t: t.sum(0) / len(t),
+        dist.ReduceOp.MAX: lambda t: t.amax(0),
+        dist.ReduceOp.MIN: lambda t: t.amin(0),
+    }
+
+    def __init__(self, world_size, timeout=120):
+        self.world_size = world_size
+        self.timeout = timeout
+        self._local = threading.local()
+        self._cond = threading.Condition()
+        self._turn = 0
+        self._arrivals = []
+        self._finished = set()
+        self._error = None
+        self._rng_states = [None] * world_size
+
+    def run(self, fn):
+        """Return `[fn(0), ..., fn(world_size - 1)]`, each run as rank `rank`."""
+        initial_rng_state = self._get_rng_state()
+        self._rng_states = [initial_rng_state] * self.world_size
+        results = [None] * self.world_size
+        threads = [
+            threading.Thread(target=self._run_rank, args=(fn, rank, results), daemon=True)
+            for rank in range(self.world_size)
+        ]
+        collectives = dict(
+            get_rank=lambda group=None: self._local.rank,
+            get_world_size=lambda group=None: self.world_size,
+            is_initialized=lambda: True,
+            all_reduce=self.all_reduce,
+            broadcast=self.broadcast,
+            broadcast_object_list=self.broadcast_object_list,
+            barrier=self.barrier,
+        )
+        with patch.multiple(dist, **collectives):
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(self.timeout * 10)
+        self._set_rng_state(initial_rng_state)
+        if self._error is not None:
+            raise self._error
+        assert not any(thread.is_alive() for thread in threads), "mock ranks did not finish"
+        return results
+
+    def all_reduce(self, tensor, op=dist.ReduceOp.SUM, group=None, async_op=False):
+        def reduce(tensors):
+            result = self.REDUCTIONS[op](torch.stack([t.clone() for t in tensors]))
+            for t in tensors:
+                t.copy_(result)
+
+        self._collective(("all_reduce", op, tuple(tensor.shape), tensor.dtype), tensor, reduce)
+
+    def broadcast(self, tensor, src, group=None, async_op=False):
+        def broadcast(tensors):
+            for t in tensors:
+                t.copy_(tensors[src])
+
+        self._collective(("broadcast", src, tuple(tensor.shape), tensor.dtype), tensor, broadcast)
+
+    def broadcast_object_list(self, object_list, src=0, group=None, device=None):
+        def broadcast(lists):
+            for objects in lists:
+                objects[:] = copy.deepcopy(lists[src])
+
+        self._collective(("broadcast_object_list", src, len(object_list)), object_list, broadcast)
+
+    def barrier(self, group=None, async_op=False, device_ids=None):
+        self._collective(("barrier",), None, lambda _: None)
+
+    def _run_rank(self, fn, rank, results):
+        self._local.rank = rank
+        try:
+            with self._cond:
+                self._wait_for_turn(rank)
+            results[rank] = fn(rank)
+            with self._cond:
+                if self._arrivals:
+                    raise RuntimeError(f"rank {rank} finished while other ranks wait at a collective")
+                self._finished.add(rank)
+                self._pass_turn(rank, (rank + 1) % self.world_size)
+        except BaseException as e:
+            with self._cond:
+                if self._error is None:
+                    self._error = e
+                self._cond.notify_all()
+
+    def _collective(self, signature, payload, compute):
+        rank = self._local.rank
+        with self._cond:
+            if self._finished:
+                raise RuntimeError(f"rank {rank} reached {signature[0]} after other ranks finished")
+            self._arrivals.append((signature, payload))
+            if len(self._arrivals) < self.world_size:
+                self._pass_turn(rank, rank + 1)
+            else:
+                signatures = [s for s, _ in self._arrivals]
+                if any(s != signatures[0] for s in signatures):
+                    raise RuntimeError(f"ranks called mismatched collectives: {signatures}")
+                compute([p for _, p in self._arrivals])
+                self._arrivals = []
+                self._pass_turn(rank, 0)
+            self._wait_for_turn(rank)
+
+    def _pass_turn(self, rank, next_rank):
+        self._rng_states[rank] = self._get_rng_state()
+        self._turn = next_rank
+        self._cond.notify_all()
+
+    def _wait_for_turn(self, rank):
+        if not self._cond.wait_for(lambda: self._turn == rank or self._error, self.timeout):
+            raise TimeoutError(f"rank {rank} waited more than {self.timeout} s for its turn")
+        if self._error is not None:
+            raise RuntimeError("another mock rank failed")
+        self._set_rng_state(self._rng_states[rank])
+
+    @staticmethod
+    def _get_rng_state():
+        return torch.get_rng_state(), np.random.get_state(), random.getstate()
+
+    @staticmethod
+    def _set_rng_state(state):
+        torch_state, numpy_state, python_state = state
+        torch.set_rng_state(torch_state)
+        np.random.set_state(numpy_state)
+        random.setstate(python_state)
 
 
 def make_problem():
@@ -62,7 +203,7 @@ def make_problem():
 def make_options(n_positions, batching):
     options = api.LSQMLOptions()
     recon = options.reconstructor_options
-    recon.default_device = api.Devices.GPU
+    recon.default_device = api.Devices.CPU
     recon.default_dtype = api.Dtypes.FLOAT64
     # Random: one minibatch. Uniform and compact: two minibatches, so later minibatches start
     # from earlier updates (uniform) or the epoch-end object update combines directions
@@ -86,14 +227,8 @@ def make_options(n_positions, batching):
     return options
 
 
-def run_one_epoch(rank, world_size, port, out_dir, batching=api.BatchingModes.RANDOM):
-    for name in LAUNCH_VARIABLES:
-        os.environ.pop(name, None)
-    if world_size > 1:
-        os.environ.update(
-            MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port),
-            RANK=str(rank), WORLD_SIZE=str(world_size), LOCAL_RANK=str(rank),
-        )
+def run_one_epoch(batching):
+    """Return the updates of one epoch, and the parameters after it."""
     problem = make_problem()
     task = PtychographyTask(make_options(len(problem["diffraction_data"]), batching), **problem)
 
@@ -107,32 +242,41 @@ def run_one_epoch(rank, world_size, port, out_dir, batching=api.BatchingModes.RA
 
     start = compared_state()
     task.run(1)
-    if rank == 0:
-        updates = {name: value - start[name] for name, value in compared_state().items()}
-        np.savez(os.path.join(out_dir, f"ranks_{world_size}.npz"), **updates)
-    if dist.is_initialized():
-        dist.barrier()
-        dist.destroy_process_group()
+    end = compared_state()
+    return {name: end[name] - start[name] for name in end}, end
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+@pytest.fixture
+def restore_global_state(monkeypatch):
+    for name in LAUNCH_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    dtype, level = torch.get_default_dtype(), task_logger.level
+    yield
+    # Every task sets the default dtype, and tasks on ranks other than 0 silence the logger.
+    torch.set_default_dtype(dtype)
+    task_logger.setLevel(level)
 
 
+@pytest.mark.parametrize("world_size", [2, 3])
 @pytest.mark.parametrize(
     "batching", [api.BatchingModes.RANDOM, api.BatchingModes.UNIFORM, api.BatchingModes.COMPACT]
 )
-def test_two_ranks_reproduce_single_rank_epoch_updates(tmp_path, batching):
-    for world_size in (1, 2):
-        mp.spawn(run_one_epoch, args=(world_size, free_port(), str(tmp_path), batching), nprocs=world_size)
-    one, two = (np.load(tmp_path / f"ranks_{n}.npz") for n in (1, 2))
+def test_mock_ranks_reproduce_single_process_epoch_updates(restore_global_state, batching, world_size):
+    single, _ = run_one_epoch(batching)
+    ranks = MockRanks(world_size).run(lambda rank: run_one_epoch(batching))
+
+    # The parameters are broadcast from rank 0 at the end of the epoch.
+    for rank in range(1, world_size):
+        for name, value in ranks[rank][1].items():
+            np.testing.assert_array_equal(value, ranks[0][1][name], err_msg=f"{name} on rank {rank}")
+
+    distributed = ranks[0][0]
     for name in ("object", "probe", "positions", "weights"):
-        assert np.linalg.norm(one[name]) > 0, f"{name} was not updated"
-        rel = np.linalg.norm(two[name] - one[name]) / np.linalg.norm(one[name])
+        assert np.linalg.norm(single[name]) > 0, f"{name} was not updated"
+        rel = np.linalg.norm(distributed[name] - single[name]) / np.linalg.norm(single[name])
         # In uniform batching the second minibatch sees an updated object, so the position
         # denominators differ and each rank normalizes by the maximum over its own positions
-        # (about 1% here); a 1/N error would show as 50%.
-        tol = 5e-2 if name == "positions" and batching == api.BatchingModes.UNIFORM else 1e-8
-        assert rel < tol, f"{name}: two-rank update differs from one-rank update by {rel:.3g}"
+        # (see the TODO in `position_correction.py`): 4% with 2 ranks and 8% with 3 here,
+        # where a 1/N error would show as 50% and 67%.
+        tol = 0.15 if name == "positions" and batching == api.BatchingModes.UNIFORM else 1e-8
+        assert rel < tol, f"{name}: {world_size}-rank update differs from single-process update by {rel:.3g}"
