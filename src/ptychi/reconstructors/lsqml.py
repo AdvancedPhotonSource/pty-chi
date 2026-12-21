@@ -553,6 +553,7 @@ class LSQMLReconstructor(AnalyticalIterativePtychographyReconstructor):
                         self.current_epoch,
                         probe_mode_index=0,
                         apply_updates=False,
+                        global_indices=self.indices[-1] if self.partitions_minibatches else None,
                     )
 
             # Update buffered data for momentum acceleration.
@@ -1679,6 +1680,7 @@ class LSQMLReconstructor(AnalyticalIterativePtychographyReconstructor):
             unique_probes,
             self.parameter_group.object.step_size,
             object_gradients=lambda: self.forward_model.get_object_position_gradients(indices),
+            distributed=self.partitions_minibatches,
         )
         if getattr(self.forward_model, "resampling_enabled", False):
             delta_pos = self.forward_model.probe_displacements_to_object_pixels(delta_pos)
@@ -1825,6 +1827,8 @@ class LSQMLReconstructor(AnalyticalIterativePtychographyReconstructor):
 
 
 class MultiprocessLSQMLReconstructor(LSQMLReconstructor, MultiprocessMixin):
+    partitions_minibatches = True
+
     def run_minibatch(self, input_data, y_true, *args, **kwargs) -> None:
         full_indices = input_data[0]
         indices = self.get_chunk_of_current_rank(full_indices)
@@ -1858,7 +1862,6 @@ class MultiprocessLSQMLReconstructor(LSQMLReconstructor, MultiprocessMixin):
             self.apply_reconstruction_parameter_updates(full_indices)
 
         self.update_batch_loss(y_pred, y_true)
-        self.loss_tracker.synchronize_accumulated_losses()
 
     def _synchronize_minibatch_gradients(self) -> None:
         """Reduce the update vectors so that every rank holds those of the whole minibatch.
@@ -1871,8 +1874,8 @@ class MultiprocessLSQMLReconstructor(LSQMLReconstructor, MultiprocessMixin):
           were solved for that direction, so a second sum would scale the step by the number
           of ranks.
         - The other parameters are averaged. The probe's main-mode direction is already the
-          minibatch mean on every rank, which averaging leaves unchanged, and the OPR eigenmode
-          updates computed from each rank's positions are averaged.
+          minibatch mean on every rank, and each OPR eigenmode uses the shared minibatch
+          direction. Averaging preserves these updates.
         """
         group = self.parameter_group
         per_position = [
