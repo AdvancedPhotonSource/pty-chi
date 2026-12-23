@@ -281,7 +281,7 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
 
     def compute_updates_object_probe(self, op, p, psi_far, gradF, d):
         grad_o, grad_op = self.gradient_o(p, gradF)
-        grad_p = self.parameter_group.probe.options.rho * self.gradient_p(op, gradF)
+        grad_p = self.probe_rho(p) * self.gradient_p(op, gradF)
 
         if self.options.method == "CG" and self.current_epoch > 0:
             eta_o = self.eta_o
@@ -313,7 +313,7 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
         alpha *= op.shape[0] / self.batch_size
 
         delta_o = alpha * eta_o
-        delta_p = self.parameter_group.probe.options.rho * alpha * eta_p
+        delta_p = self.probe_rho(p) * alpha * eta_p
         return (delta_o, delta_p)
 
     def compute_updates_object_probe_positions(self, op, p, pos, psi_far, gradF, d):
@@ -321,7 +321,7 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
         grad_o, grad_op = self.gradient_o(p, gradF, gradF_o)
         if self.patch_shift:
             gradF_o = torch.fft.fft2(gradF_o)  # position projections are taken by Parseval
-        grad_p = self.parameter_group.probe.options.rho * self.gradient_p(op, gradF)
+        grad_p = self.probe_rho(p) * self.gradient_p(op, gradF)
         grad_pos, op_derivs = self.gradient_pos(op, pos, gradF_o)
         grad_pos = self.parameter_group.probe_positions.options.rho * grad_pos
 
@@ -389,7 +389,7 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
         alpha *= op.shape[0] / self.batch_size
 
         delta_o = alpha * eta_o
-        delta_p = self.parameter_group.probe.options.rho * alpha * eta_p
+        delta_p = self.probe_rho(p) * alpha * eta_p
         delta_pos = self.parameter_group.probe_positions.options.rho * alpha * eta_pos
 
         return (delta_o, delta_p, delta_pos)
@@ -480,6 +480,10 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
         bottom = torch.where(bottom > 1e-6 * scale, bottom, fallback)
         return top / bottom
 
+    def probe_rho(self, p):
+        """Probe step weight: `rho` times the RMS probe amplitude, so `rho` is dimensionless."""
+        return self.parameter_group.probe.options.rho * p.abs().square().mean().sqrt()
+
     def patch_gradient(self, p, gradF):
         """Mode-summed gradient with respect to the object patches, sum_mu conj(p_mu) gradF_mu."""
         return torch.sum(torch.conj(p) * gradF, dim=1)
@@ -549,7 +553,7 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
         """Step length for the object and probe update"""
 
         top = -redot(do1, do2) - redot(dp1, dp2)
-        dp2 = self.parameter_group.probe.options.rho * dp2
+        dp2 = self.probe_rho(p) * dp2
 
         dm2 = dp2 * op + p * dop2
         d2m2 = 2 * dp2 * dop2
@@ -564,7 +568,7 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
 
         top = -redot(do1, do2) - redot(dp1, dp2) - torch.sum(dpos1 * dpos2)
 
-        dp2 = self.parameter_group.probe.options.rho * dp2
+        dp2 = self.probe_rho(p) * dp2
         dpos2 = self.parameter_group.probe_positions.options.rho * dpos2
 
         a2 = dop2 + self.shift_derivative(op_derivs, dpos2)
@@ -589,8 +593,8 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
     def calc_hessian3_object_probe(self, p, dp1, dp2, d, gradF, psi_far, op, dop1, dop2):
         """{B(g, g), B(g, eta), B(eta, eta)} for the object and probe."""
 
-        dp1 = self.parameter_group.probe.options.rho * dp1
-        dp2 = self.parameter_group.probe.options.rho * dp2
+        dp1 = self.probe_rho(p) * dp1
+        dp2 = self.probe_rho(p) * dp2
 
         propagate = self.forward_model.free_space_propagator.propagate_forward
         Ldm1 = propagate(dp1 * op + p * dop1)
@@ -606,8 +610,8 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
     ):
         """{B(g, g), B(g, eta), B(eta, eta)} for the object, probe and positions."""
 
-        dp1 = self.parameter_group.probe.options.rho * dp1
-        dp2 = self.parameter_group.probe.options.rho * dp2
+        dp1 = self.probe_rho(p) * dp1
+        dp2 = self.probe_rho(p) * dp2
 
         dpos1 = self.parameter_group.probe_positions.options.rho * dpos1
         dpos2 = self.parameter_group.probe_positions.options.rho * dpos2
