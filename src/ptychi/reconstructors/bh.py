@@ -60,12 +60,12 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
         self.eps = 1e-8
         # cg varibales
         if self.options.method == "CG":
-            self.eta_pos = torch.empty([dataset.patterns.shape[0],2])
-            
+            self.eta_pos = torch.empty([dataset.patterns.shape[0], 2])
+
     def build_forward_model(self):
         # BHReconstructor requires subpixel shifts on the object, not the probe.
         self.forward_model = fm.PlanarPtychographyForwardModel(
-            parameter_group=self.parameter_group, 
+            parameter_group=self.parameter_group,
             retain_intermediates=True,
             detector_size=tuple(self.dataset.patterns.shape[-2:]),
             wavelength_m=self.dataset.wavelength_m,
@@ -73,7 +73,7 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
             pad_for_shift=self.options.forward_model_options.pad_for_shift,
             low_memory_mode=self.options.forward_model_options.low_memory_mode,
             shift_operator=self.options.forward_model_options.shift_operator,
-            apply_subpixel_shifts_on_probe=False
+            apply_subpixel_shifts_on_probe=False,
         )
 
     def build_loss_tracker(self):
@@ -175,9 +175,7 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
             delta_o = delta_o.unsqueeze(0)
             delta_p_all_modes = delta_p[None, :, :]
             delta_pos = torch.zeros_like(probe_positions.data)
-            delta_pos[indices] = self.forward_model.probe_displacements_to_object_pixels(
-                delta_pos0
-            )
+            delta_pos[indices] = self.forward_model.probe_displacements_to_object_pixels(delta_pos0)
 
         elif o_opt and p_opt and (not pos_opt):
             (delta_o, delta_p) = self.compute_updates_object_probe(op, p, psi_far, gradF, d)
@@ -227,11 +225,17 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
             return dy * ey * syy + (dy * ex + dx * ey) * sxy + dx * ex * sxx
         fy = torch.fft.fftfreq(patches.shape[-2], device=patches.device)
         fx = torch.fft.fftfreq(patches.shape[-1], device=patches.device)
+
         def factor(vector):
-            return 2j * torch.pi * (
-                fy[None, None, :, None] * vector[:, 0, None, None, None]
-                + fx[None, None, None, :] * vector[:, 1, None, None, None]
+            return (
+                2j
+                * torch.pi
+                * (
+                    fy[None, None, :, None] * vector[:, 0, None, None, None]
+                    + fx[None, None, None, :] * vector[:, 1, None, None, None]
+                )
             )
+
         multiplier = factor(direction)
         if second_direction is not None:
             multiplier = multiplier * factor(second_direction)
@@ -303,9 +307,12 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
         return (delta_o, delta_p)
 
     def compute_updates_object_probe_positions(self, op, p, pos, psi_far, gradF, d):
-        grad_o, grad_op = self.gradient_o(p, gradF)
+        gradF_o = self.patch_gradient(p, gradF)
+        grad_o, grad_op = self.gradient_o(p, gradF, gradF_o)
+        if self.patch_shift:
+            gradF_o = torch.fft.fft2(gradF_o)  # position projections are taken by Parseval
         grad_p = self.parameter_group.probe.options.rho * self.gradient_p(op, gradF)
-        grad_pos, op_derivs = self.gradient_pos(op, p, pos, gradF)
+        grad_pos, op_derivs = self.gradient_pos(op, pos, gradF_o)
         grad_pos = self.parameter_group.probe_positions.options.rho * grad_pos
 
         if self.options.method == "CG" and self.current_epoch > 0:
@@ -313,6 +320,10 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
             eta_op = self.object_direction_patches(eta_o)
             eta_p = self.eta_p
             eta_pos = self.eta_pos[self.indices]
+            projections = self.hessian_position_projections(
+                gradF_o, op, op_derivs, (grad_op, grad_o), (eta_op, eta_o)
+            )
+            del gradF_o
             Qgg, Bge, Qee = self.calc_hessian3_object_probe_positions(
                 p,
                 grad_p,
@@ -326,8 +337,7 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
                 grad_op,
                 eta_op,
                 op_derivs,
-                grad_o,
-                eta_o,
+                projections,
             )
             beta = Bge / Qee
             eta_o = -grad_o + beta * eta_o
@@ -342,8 +352,20 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
             eta_op = -grad_op
             eta_p = -grad_p
             eta_pos = -grad_pos
+            del gradF_o
             alpha = self.calc_alpha_object_probe_positions(
-                p, grad_o, grad_p, grad_pos, eta_o, eta_p, eta_pos, d, gradF, psi_far, op, eta_op,
+                p,
+                grad_o,
+                grad_p,
+                grad_pos,
+                eta_o,
+                eta_p,
+                eta_pos,
+                d,
+                gradF,
+                psi_far,
+                op,
+                eta_op,
                 op_derivs,
             )
         del op_derivs
@@ -374,14 +396,11 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
         """
 
         A = torch.sqrt(torch.sum(torch.abs(psi_far) ** 2, dim=1, keepdim=True)) + self.eps
-        td = d * (psi_far / A)
-        td = psi_far - td
-        td = td * self.current_constrained_pixel_mask
+        factor = 2 * (1 - d / A) * self.current_constrained_pixel_mask
         # Compensate FFT normalization only for the far-field Fourier propagator.
         if isinstance(self.forward_model.free_space_propagator, fm.FourierPropagator):
-            td *= psi_far.shape[-1] * psi_far.shape[-2]
-        res = 2 * self.forward_model.free_space_propagator.propagate_backward(td)
-        return res
+            factor *= psi_far.shape[-1] * psi_far.shape[-2]
+        return self.forward_model.free_space_propagator.propagate_backward(psi_far * factor)
 
     def hessianF(self, psi_far, psi_far1, psi_far2, data):
         """
@@ -399,30 +418,25 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
         v1 = torch.sum(self.current_constrained_pixel_mask * (1 - d0) * reprod(psi_far1, psi_far2))
         c1 = torch.sum(reprod(l0, psi_far1), dim=1, keepdim=True)
         c2 = torch.sum(reprod(l0, psi_far2), dim=1, keepdim=True)
-        v2 = torch.sum(
-            self.current_constrained_pixel_mask
-            * d0
-            * c1
-            * c2
-        )
+        v2 = torch.sum(self.current_constrained_pixel_mask * d0 * c1 * c2)
         return 2 * (v1 + v2)
 
     def hessianF3(self, psi_far, psi_far1, psi_far2, data):
         """`hessianF` for (1, 1), (1, 2), (2, 2) in one pass."""
 
         A = torch.sqrt(torch.sum(torch.abs(psi_far) ** 2, dim=1, keepdim=True)) + self.eps
-        l0 = psi_far / A
         d0 = data / A
         mask = self.current_constrained_pixel_mask
         w1 = mask * (1 - d0)
-        w2 = mask * d0
+        w2 = mask * d0 / A**2  # 1/A of l0 = psi_far / A is folded in here instead of c1, c2
         del A, d0
-        c1 = torch.sum(reprod(l0, psi_far1), dim=1, keepdim=True)
-        c2 = torch.sum(reprod(l0, psi_far2), dim=1, keepdim=True)
-        del l0
-        h11 = torch.sum(w1 * reprod(psi_far1, psi_far1)) + torch.sum(w2 * c1 * c1)
-        h12 = torch.sum(w1 * reprod(psi_far1, psi_far2)) + torch.sum(w2 * c1 * c2)
-        h22 = torch.sum(w1 * reprod(psi_far2, psi_far2)) + torch.sum(w2 * c2 * c2)
+        c1 = torch.sum(reprod(psi_far, psi_far1), dim=1, keepdim=True)
+        c2 = torch.sum(reprod(psi_far, psi_far2), dim=1, keepdim=True)
+        w1_psi_far1 = w1 * psi_far1
+        h11 = redot(w1_psi_far1, psi_far1) + torch.sum(w2 * c1 * c1)
+        h12 = redot(w1_psi_far1, psi_far2) + torch.sum(w2 * c1 * c2)
+        del w1_psi_far1
+        h22 = redot(w1 * psi_far2, psi_far2) + torch.sum(w2 * c2 * c2)
         return 2 * h11, 2 * h12, 2 * h22
 
     def fused_step_length(self, top, beta, Qgg, Bge, Qee):
@@ -435,21 +449,26 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
         bottom = torch.where(bottom > 1e-6 * scale, bottom, fallback)
         return top / bottom
 
-    def gradient_o(self, p, gradF):
+    def patch_gradient(self, p, gradF):
+        """Mode-summed gradient with respect to the object patches, sum_mu conj(p_mu) gradF_mu."""
+        return torch.sum(torch.conj(p) * gradF, dim=1)
+
+    def gradient_o(self, p, gradF, gradF_o=None):
         """
         Gradient with respect to the object.
 
         Summed over probe modes (dim=1), since the object is illuminated by
         every mutually incoherent mode. Contrast with `gradient_p`, where each
-        probe mode keeps its own, unsummed gradient.
+        probe mode keeps its own, unsummed gradient. `gradF_o` optionally
+        supplies a precomputed `patch_gradient(p, gradF)`.
         """
 
-        tmp = torch.conj(p) * gradF
-        tmp = torch.sum(tmp, dim=1)
+        if gradF_o is None:
+            gradF_o = self.patch_gradient(p, gradF)
 
         grad_probe_grid = self.forward_model.place_object_patches_on_probe_grid(
             self.positions,
-            tmp,
+            gradF_o,
             integer_mode=False,
         )
         grad_o = self.forward_model.object_update_to_native_grid(grad_probe_grid)
@@ -473,11 +492,16 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
 
         return torch.sum(torch.conj(op) * gradF, axis=0)
 
-    def gradient_pos(self, op, p, pos, gradF):
-        """Gradient with respect to positions, and the first derivatives (dS/dq_y, dS/dq_x)."""
+    def gradient_pos(self, op, pos, gradF_o):
+        """Gradient with respect to positions, and `op_derivs` for `shift_derivative`:
+        fft2 of the patches for the patch operator (gradF_o given as fft2),
+        else (dS/dq_y, dS/dq_x)."""
 
+        if self.patch_shift:
+            op_hat = torch.fft.fft2(op[:, 0])
+            return self.fourier_projections(gradF_o, op_hat, FIRST_ORDERS), op_hat
         op_derivs = tuple(self.position_derivatives(op, pos, FIRST_ORDERS))
-        grad_pos = torch.stack([redot(gradF, p * t, axis=(1, 2, 3)) for t in op_derivs], dim=-1)
+        grad_pos = torch.stack([redot(gradF_o, t[:, 0], axis=(1, 2)) for t in op_derivs], dim=-1)
         return grad_pos, op_derivs
 
     def calc_alpha_object(self, p, do1, do2, d, psi_far, dop2):
@@ -512,8 +536,7 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
         dp2 = self.parameter_group.probe.options.rho * dp2
         dpos2 = self.parameter_group.probe_positions.options.rho * dpos2
 
-        sy, sx = op_derivs
-        a2 = dop2 + dpos2[:, 0, None, None, None] * sy + dpos2[:, 1, None, None, None] * sx
+        a2 = dop2 + self.shift_derivative(op_derivs, dpos2)
         Ldm2 = self.forward_model.free_space_propagator.propagate_forward(dp2 * op + p * a2)
         bottom = self.hessianF(psi_far, Ldm2, Ldm2, d)
         del Ldm2
@@ -544,13 +567,11 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
         h11, h12, h22 = self.hessianF3(psi_far, Ldm1, Ldm2, d)
         del Ldm1, Ldm2
 
-        h11 += redot(gradF, 2 * dp1 * dop1)
-        h12 += redot(gradF, dp1 * dop2 + dp2 * dop1)
-        h22 += redot(gradF, 2 * dp2 * dop2)
-        return h11, h12, h22
+        p11, p12, p22 = self.probe_terms(gradF, dp1, dp2, dop1, dop2)
+        return h11 + p11, h12 + p12, h22 + p22
 
     def calc_hessian3_object_probe_positions(
-        self, p, dp1, dp2, dpos1, dpos2, d, gradF, psi_far, op, dop1, dop2, op_derivs, do1, do2
+        self, p, dp1, dp2, dpos1, dpos2, d, gradF, psi_far, op, dop1, dop2, op_derivs, projections
     ):
         """{B(g, g), B(g, eta), B(eta, eta)} for the object, probe and positions."""
 
@@ -563,28 +584,43 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
         propagate = self.forward_model.free_space_propagator.propagate_forward
 
         # first order: dop_i + D_i op
-        sy, sx = op_derivs
-        a1 = dop1 + dpos1[:, 0, None, None, None] * sy + dpos1[:, 1, None, None, None] * sx
-        a2 = dop2 + dpos2[:, 0, None, None, None] * sy + dpos2[:, 1, None, None, None] * sx
+        a1 = dop1 + self.shift_derivative(op_derivs, dpos1)
+        a2 = dop2 + self.shift_derivative(op_derivs, dpos2)
         Ldm1 = propagate(dp1 * op + p * a1)
         Ldm2 = propagate(dp2 * op + p * a2)
+        p11, p12, p22 = self.probe_terms(gradF, dp1, dp2, a1, a2)
+        del a1, a2
         h11, h12, h22 = self.hessianF3(psi_far, Ldm1, Ldm2, d)
         del Ldm1, Ldm2
 
         # second order: <gradF, p D_j dop_i> and <gradF, p D_i D_j op> from per-position
         # projections of the base derivatives
-        r_op = self.position_projections(gradF, p, op, SECOND_ORDERS)
-        r1 = self.position_projections(gradF, p, dop1, FIRST_ORDERS, do1)
-        r2 = self.position_projections(gradF, p, dop2, FIRST_ORDERS, do2)
+        r_op, r1, r2 = projections
 
-        h11 += 2 * torch.sum(r1 * dpos1) + self.second_order_term(r_op, dpos1, dpos1)
-        h11 += redot(gradF, 2 * dp1 * a1)
-        h12 += torch.sum(r1 * dpos2) + torch.sum(r2 * dpos1)
+        h11 += p11 + 2 * torch.sum(r1 * dpos1) + self.second_order_term(r_op, dpos1, dpos1)
+        h12 += p12 + torch.sum(r1 * dpos2) + torch.sum(r2 * dpos1)
         h12 += self.second_order_term(r_op, dpos1, dpos2)
-        h12 += redot(gradF, dp1 * a2 + dp2 * a1)
-        h22 += 2 * torch.sum(r2 * dpos2) + self.second_order_term(r_op, dpos2, dpos2)
-        h22 += redot(gradF, 2 * dp2 * a2)
+        h22 += p22 + 2 * torch.sum(r2 * dpos2) + self.second_order_term(r_op, dpos2, dpos2)
         return h11, h12, h22
+
+    def probe_terms(self, gradF, dp1, dp2, a1, a2):
+        """<gradF, 2 dp1 a1>, <gradF, dp1 a2 + dp2 a1>, <gradF, 2 dp2 a2>, using
+        redot(gradF, dp a) = redot(sum_n conj(a_n) gradF_n, dp)."""
+        g1 = self.gradient_p(a1, gradF)
+        g2 = self.gradient_p(a2, gradF)
+        return 2 * redot(g1, dp1), redot(g2, dp1) + redot(g1, dp2), 2 * redot(g2, dp2)
+
+    @property
+    def patch_shift(self):
+        """True if positions shift probe-sized patches by FFT rather than the full object."""
+        return self.forward_model.resolved_shift_operator != ShiftOperators.FULL_OBJECT
+
+    def wavenumbers(self, x):
+        """FFT derivative factors 2*pi*i*f_y (column) and 2*pi*i*f_x (row) for the grid of x."""
+        h, w = x.shape[-2:]
+        fy = torch.fft.fftfreq(h, device=x.device, dtype=x.real.dtype)
+        fx = torch.fft.fftfreq(w, device=x.device, dtype=x.real.dtype)
+        return 2j * torch.pi * fy[:, None], 2j * torch.pi * fx
 
     def position_derivatives(self, patches, positions, orders, object_array=None):
         """Yield d^(m+n) S / dq_y^m dq_x^n of the sampled object for each (m, n) in orders."""
@@ -599,12 +635,47 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
         for m, n in orders:
             yield torch.fft.ifft2(f * (ky**m * kx**n))
 
-    def position_projections(self, gradF, p, patches, orders, object_array=None):
-        """Per-position <gradF, p * d^(m+n) S> for each order, shape (batch, len(orders))."""
-        return torch.stack([
-            redot(gradF, p * t, axis=(1, 2, 3))
-            for t in self.position_derivatives(patches, self.positions, orders, object_array)
-        ], dim=-1)
+    def shift_derivative(self, op_derivs, dpos):
+        """First position derivative of the patches along per-position dpos, from `op_derivs`."""
+        dy, dx = dpos[:, 0, None, None], dpos[:, 1, None, None]
+        if self.patch_shift:
+            ky, kx = self.wavenumbers(op_derivs)
+            return torch.fft.ifft2(op_derivs * (ky * dy + kx * dx))[:, None]
+        sy, sx = op_derivs
+        return dy[:, None] * sy + dx[:, None] * sx
+
+    def hessian_position_projections(self, gradF_o, op, op_derivs, *directions):
+        """Projections of gradF_o on D_i D_j S and on D_i dop for each (dop, do) direction."""
+        if self.patch_shift:
+            r_op = self.fourier_projections(gradF_o, op_derivs, SECOND_ORDERS)
+        else:
+            r_op = self.position_projections(gradF_o, op, SECOND_ORDERS)
+        r_dirs = [
+            self.position_projections(gradF_o, dop, FIRST_ORDERS, do) for dop, do in directions
+        ]
+        return r_op, *r_dirs
+
+    def position_projections(self, gradF_o, patches, orders, object_array=None):
+        """Per-position <gradF_o, d^(m+n) S> per order, (batch, len(orders)); for the patch
+        operator gradF_o is given as fft2."""
+        if self.patch_shift:
+            return self.fourier_projections(gradF_o, torch.fft.fft2(patches[:, 0]), orders)
+        return torch.stack(
+            [
+                redot(gradF_o, t[:, 0], axis=(1, 2))
+                for t in self.position_derivatives(patches, self.positions, orders, object_array)
+            ],
+            dim=-1,
+        )
+
+    def fourier_projections(self, g_hat, s_hat, orders):
+        """`position_projections` by Parseval from g_hat = fft2(gradF_o) and s_hat = fft2(S)."""
+        ky, kx = self.wavenumbers(s_hat)
+        k = torch.stack([ky**m * kx**n for m, n in orders])
+        # sum Re(q k) = sum(q.real k.real - q.imag k.imag), as one matmul over pixels
+        k = torch.stack([k.real, -k.imag], dim=-1).reshape(len(orders), -1)
+        q = torch.conj(g_hat) * s_hat
+        return torch.view_as_real(q).reshape(q.shape[0], -1) @ k.T / q[0].numel()
 
     def second_order_term(self, r, a, b):
         """sum_n of <gradF, p D_a D_b S> from second-derivative projections r (batch, 3)."""
