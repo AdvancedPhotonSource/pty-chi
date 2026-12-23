@@ -102,6 +102,15 @@ class PtychographyCompactBatchSampler(torch.utils.data.Sampler):
         return int(np.ceil(len(self.positions) / self.batch_size))
 
     def build_clusters(self):
+        if get_rank() == 0:
+            self._build_clusters_worker()
+        if get_world_size() > 1:
+            # All ranks split the same ordered clusters into rank-local chunks.
+            batches = [self.clusters_of_indices if get_rank() == 0 else None]
+            torch.distributed.broadcast_object_list(batches, src=0, device=torch.get_default_device())
+            self.clusters_of_indices = batches[0]
+
+    def _build_clusters_worker(self):
         self.clusters_of_indices = []
         cluster_labels, centers, _, distmat = self.get_best_kmeans()
         cluster_labels, centers, distmat = self.refine_clusters(cluster_labels, centers, distmat)
@@ -305,7 +314,12 @@ class PtychographyUniformBatchSampler(torch.utils.data.Sampler):
         return math.ceil(len(self.positions) / self.batch_size)
 
     def __iter__(self):
-        for i in np.random.choice(range(len(self)), len(self), replace=False):
+        order = np.random.choice(range(len(self)), len(self), replace=False)
+        if get_world_size() > 1:
+            order_tensor = torch.as_tensor(order, device=torch.get_default_device())
+            torch.distributed.broadcast(order_tensor, src=0)
+            order = order_tensor.tolist()
+        for i in order:
             yield self.batches_of_indices[i]
             
     def build_or_sync_indices(self):

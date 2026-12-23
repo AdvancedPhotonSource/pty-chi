@@ -588,10 +588,10 @@ class ProbePowerConstraintOptions(FeatureOptions):
     Target real-space sum of squared probe magnitudes over pixels and incoherent
     modes, without a pixel-area factor. With OPR, the probe is composed using the
     mean OPR weights when available. The probe and optionally the object are
-    scaled to enforce this target. To convert detector counts under lossless
-    propagation, divide their sum by
-    ``ptychi.propagate.get_intensity_scaling_factor(propagator, probe_shape)``.
-    For the default Fourier propagator this divisor is ``height * width``.
+    scaled to enforce this target. Squared probe magnitudes represent photons
+    per pixel, so this target is the incident photon count per exposure when
+    the diffraction data are in photon counts. Under unit transmission and
+    lossless propagation, it equals the total detector count.
     """
 
     scale_object: bool = True
@@ -662,6 +662,45 @@ class ProbeSupportConstraintOptions(FeatureOptions):
     @classmethod
     def _convert_fixed_probe_support_params_to_serializable_array(cls, value):
         return _as_serializable_array(value)
+
+
+@dataclass
+class ProbeSmoothingConstraintOptions(FeatureOptions):
+    """
+    Settings for smoothing the magnitude of the probe. The filter is applied to the
+    first OPR mode of every incoherent mode; the phase and the eigenmodes are left
+    unchanged.
+    """
+
+    enabled: bool = False
+
+    optimization_plan: OptimizationPlan = dataclasses.field(default_factory=OptimizationPlan)
+
+    method: enums.ProbeSmoothingMethods = enums.ProbeSmoothingMethods.MEDIAN
+    """
+    The filter applied to the probe magnitude.
+
+    GAUSSIAN: Gaussian blur with reflected edges
+    (`torchvision.transforms.functional.gaussian_blur`).
+
+    MEDIAN: median filter with reflected edges.
+    """
+
+    kernel_size: int = PydanticField(default=3, ge=1)
+    """The side length of the square filter window. Must be odd."""
+
+    sigma: Optional[float] = PydanticField(default=None, gt=0)
+    """
+    The standard deviation of the Gaussian kernel in pixels; only used by `GAUSSIAN`.
+    If None, torchvision's default `0.3 * ((kernel_size - 1) / 2 - 1) + 0.8` is used.
+    """
+
+    @field_validator("kernel_size")
+    @classmethod
+    def _validate_kernel_size_is_odd(cls, value: int) -> int:
+        if value % 2 != 1:
+            raise ValueError("`probe_options.smoothing_constraint.kernel_size` must be odd.")
+        return value
 
 
 @dataclass
@@ -778,6 +817,10 @@ class ProbeOptions(ParameterOptions):
         default_factory=ProbeSupportConstraintOptions
     )
 
+    smoothing_constraint: ProbeSmoothingConstraintOptions = field(
+        default_factory=ProbeSmoothingConstraintOptions
+    )
+
     center_constraint: ProbeCenterConstraintOptions = field(
         default_factory=ProbeCenterConstraintOptions
     )
@@ -787,9 +830,71 @@ class ProbeOptions(ParameterOptions):
     A separate step size for eigenmode update.
     """
 
+    def get_pixel_size_m(
+        self, object_pixel_size_m: float, object_pixel_size_aspect_ratio: float
+    ) -> tuple[float, float]:
+        """Return the configured probe pixel (height, width) in meters.
+
+        ``pixel_size_m`` and ``pixel_size_aspect_ratio`` are inherited independently from
+        the supplied object pixel width and aspect ratio when they are ``None``. For a
+        running task, use ``Probe.get_pixel_size_m`` to resolve the live geometry.
+        """
+        width = object_pixel_size_m if self.pixel_size_m is None else self.pixel_size_m
+        aspect_ratio = (
+            object_pixel_size_aspect_ratio
+            if self.pixel_size_aspect_ratio is None
+            else self.pixel_size_aspect_ratio
+        )
+        return width / aspect_ratio, width
+
     def check(self, options: "task_options.PtychographyTaskOptions"):
         super().check(options)
         self.center_constraint.check(options)
+        if self.initial_guess is not None:
+            # TODO: Remove this warning in 2.8.0 (two releases after 2.6.0).
+            logger.warning(
+                "Pty-Chi 2.6.0 changed propagator normalization. When reusing "
+                "`probe_options.initial_guess` from older versions, multiply probe "
+                "amplitudes by sqrt(H*W) for the old default FourierPropagator. "
+                "Fresnel/Fraunhofer conversion depends on geometry; angular-spectrum "
+                "probe units are unchanged. Already migrated probes need no conversion. "
+                "See https://github.com/AdvancedPhotonSource/pty-chi/discussions/90"
+            )
+        if self.power_constraint.enabled:
+            # TODO: Remove this warning in 2.8.0 (two releases after 2.6.0).
+            logger.warning(
+                "Pty-Chi 2.6.0 changed the units of "
+                "`probe_options.power_constraint.probe_power`: it remains the "
+                "real-space sum of squared probe magnitudes, now in incident counts "
+                "per exposure when data are photon counts. To preserve a target in "
+                "old default FourierPropagator probe units, multiply it by H*W. "
+                "Fresnel/Fraunhofer conversion depends on geometry; angular-spectrum "
+                "targets are unchanged. Targets already expressed as incident counts "
+                "need no conversion. Detector counts equal incident counts only for "
+                "unit transmission and full, lossless collection. "
+                "See https://github.com/AdvancedPhotonSource/pty-chi/discussions/90"
+            )
+        if (
+            self.optimizable
+            and self.optimizer != enums.Optimizers.SGD
+            and options.reconstructor_options.get_reconstructor_type() in (
+                enums.Reconstructors.PIE,
+                enums.Reconstructors.EPIE,
+                enums.Reconstructors.RPIE,
+                enums.Reconstructors.LSQML,
+            )
+        ):
+            # TODO: Remove this warning in 2.8.0 (two releases after 2.6.0).
+            logger.warning(
+                "Pty-Chi 2.6.0 changed probe units. Review `probe_options.step_size` "
+                "and `probe_options.optimizer_params` for non-SGD PIE/ePIE/rPIE/LSQML "
+                "updates. With Adam and fresh optimizer state, multiply the probe "
+                "step size and epsilon by the probe-amplitude conversion factor "
+                "(sqrt(H*W) for the old default FourierPropagator). "
+                "Fresnel/Fraunhofer factors depend on geometry; angular-spectrum "
+                "units are unchanged. "
+                "See https://github.com/AdvancedPhotonSource/pty-chi/discussions/90"
+            )
         if self.power_constraint.enabled and options.object_options.remove_object_probe_ambiguity.enabled:
             logger.warning(
                 "`ObjectOptions.remove_object_probe_ambiguity` and `ProbeOptions.power_constraint` "
@@ -1057,6 +1162,17 @@ class OPRModeWeightsOptions(ParameterOptions):
     lower bound is applied.
     """
 
+    normalize_intensity_variation: bool = False
+    """
+    If True, after each epoch divide the weights of the primary (0th) OPR mode by
+    their mean and multiply the primary OPR mode of the first incoherent mode by
+    the same factor. The unique probes are unchanged; this removes the scale
+    ambiguity between the intensity variation weights and the main probe mode,
+    which otherwise lets the mean weight drift (with the probe power constraint
+    enabled, the main mode shrinks to compensate). Only applies when the probe
+    has multiple OPR modes.
+    """
+
     smoothing: OPRModeWeightsSmoothingOptions = dataclasses.field(
         default_factory=OPRModeWeightsSmoothingOptions
     )
@@ -1111,7 +1227,46 @@ class OPRModeWeightsOptions(ParameterOptions):
     
     
 @dataclass
+class DetectorResponseOptions(ParameterOptions):
+    """Refinement of the shared detector gain and offset maps."""
+
+    optimizable: bool = False
+    """Enable response refinement according to ``optimization_plan``."""
+
+    optimize_gain: bool = False
+    """Refine gain, normalizing its mean over valid pixels to one after each update.
+    This fixes the global scale ambiguity with the probe.
+    """
+
+    optimize_offset: bool = True
+    """Refine the offset in measured-intensity units."""
+
+    step_size: float = PydanticField(default=1.0, gt=0)
+    """Optimizer learning rate. For analytical solvers, unit SGD applies the
+    epoch-wise intensity least-squares fit; smaller steps relax toward it.
+    Closure-based optimizers minimize squared distance to this fixed fit.
+    Autodiff uses the gradient of its configured loss and may need a smaller rate.
+    """
+
+    gain_floor: float = PydanticField(default=1e-6, gt=0)
+    """Positive floor applied to refined gain before mean normalization."""
+
+    offset_nonnegative: bool = False
+    """Constrain refined offsets to be nonnegative."""
+
+    def check(self, options: "task_options.PtychographyTaskOptions"):
+        super().check(options)
+        if self.optimizable and not (self.optimize_gain or self.optimize_offset):
+            raise ValueError("Detector response refinement requires gain or offset optimization.")
+
+
+@dataclass
 class ForwardModelOptions(Options):
+    detector_response_options: DetectorResponseOptions = dataclasses.field(
+        default_factory=DetectorResponseOptions
+    )
+    """Options for detector response refinement. Omitted maps initialize to identity."""
+
     shift_operator: enums.ShiftOperators = enums.ShiftOperators.AUTO
     """Object sampling operator. AUTO uses periodic full-object shifting for finite
     propagation distance when both probe dimensions exceed 80% of the object
@@ -1137,8 +1292,86 @@ class ForwardModelOptions(Options):
     
     diffraction_pattern_blur_sigma: Optional[float] = None
     """If not None, simulated diffraction patterns are blurred with a Gaussian kernel of
-    this sigma. This is useful to mitigate the effect of the detector's point spread function.
+    this sigma, in detector pixels. This is useful to mitigate the effect of the detector's
+    point spread function. The blur acts on the detector image, so far-field patterns are
+    blurred with the zero frequency at the center. The kernel is 2 * round(5 * sigma) + 1
+    pixels on a side, and the image edges are replicated.
     """
+
+    simulated_intensity_binning_factor: int = PydanticField(default=1, ge=1)
+    """Binning factor U applied to the simulated intensity before it is compared with the
+    data, for reconstructing on a grid finer than the detector: the number of wave-grid
+    pixels per detector pixel along each axis. The probe, object patches and exit waves
+    live on the wave grid, so the probe must be at least U times the detector size in each
+    dimension, and divisible by U. The measured diffraction patterns are not binned and
+    keep their size.
+
+    With U > 1, the forward model maps the propagated wave to the detector in this order:
+
+    1. Sum the intensity over probe modes on the wave grid.
+    2. Bin: sum each U x U block of the intensity into one pixel, so a wave grid of shape
+       (h, w) becomes (h // U, w // U).
+    3. Crop the binned intensity to the detector size if it is larger, the same detector
+       cropping as without binning.
+    4. Apply the diffraction pattern blur, then the detector response (gain and offset).
+
+    Gradients and magnitude projections use the transposes in reverse order; the transpose
+    of binning repeats each detector pixel's value over its U x U block.
+
+    In the far field the pixel size (``object_options.pixel_size_m``) is unchanged and the
+    real-space window grows U times, which removes aliasing when the probe does not fit in
+    the native window (an undersampled detector). In the near field the simulated detector
+    intensity needs a pixel pitch U times finer than the detector's. With angular-spectrum
+    propagation, which keeps the sampling between planes, divide the pixel size by U. With
+    the Fresnel transform, keep the pixel size: the U times larger grid already gives the
+    finer detector pitch. Select the propagator with ``near_field_propagator``; see the
+    initialization recommendations in the documentation for the wave-grid size.
+
+    Blocks start at the first pixel of the propagator's output array. In the far field
+    that is the zero-frequency pixel of the internal (unshifted) FFT ordering, which
+    matches the ``binning_2D`` convention of PtychoShelves and fold_slice, where
+    ``p.detector.upsampling`` is the base-2 logarithm of this factor. Summing rather than
+    averaging conserves the photon count, so ``rescale_probe`` and ``probe_power`` keep
+    their meaning.
+    """
+
+    near_field_propagator: enums.NearFieldPropagators = enums.NearFieldPropagators.UNSELECTED
+    """Free-space propagator for a finite ``data_options.free_space_propagation_distance_m``.
+    Leave it UNSELECTED for far-field data. With N wave-grid pixels of size dx along an
+    axis and the ``simulated_intensity_binning_factor`` U:
+
+    - ANGULAR_SPECTRUM keeps the pixel size between planes, so after binning it implies
+      a detector pitch of ``U * dx``. Choose it when the pixel size is the detector pitch
+      divided by U.
+    - FRESNEL_TRANSFORM implies a detector pitch of ``U * wavelength * abs(z) / (N * dx)``
+      after binning. Choose it when the pixel size is
+      ``U * wavelength * abs(z) / (N * detector pitch)``.
+
+    For a new setup, angular spectrum suits illumination that fills the detector, and the
+    Fresnel transform a probe that is compact relative to the detector. Both are correctly
+    sampled when the sampling number ``S = N * q**2 / (wavelength * abs(z))`` is at least
+    1, where ``q`` is the simulated detector pitch (the implied detector pitch divided by
+    U). The forward model logs the implied detector pitch and S at the DEBUG level and
+    warns when S is below 1 along either axis.
+    :func:`ptychi.utils.get_suggested_wave_grid_size` gives the smallest wave grid with
+    S of at least 1 at a given detector pitch.
+
+    UNSELECTED in the near field is deprecated: it selects the Fresnel transform when
+    ``N * dx**2 < wavelength * abs(z)`` along either axis and the angular spectrum
+    otherwise, and warns with the selection and the detector pitch it implies.
+    """
+
+    def check(self, options: "task_options.PtychographyTaskOptions"):
+        super().check(options)
+        if (
+            self.near_field_propagator != enums.NearFieldPropagators.UNSELECTED
+            and not np.isfinite(options.data_options.free_space_propagation_distance_m)
+        ):
+            raise ValueError(
+                "`reconstructor_options.forward_model_options.near_field_propagator` applies "
+                "only at a finite `data_options.free_space_propagation_distance_m`. Leave it "
+                "UNSELECTED for far-field data."
+            )
 
 
 @dataclass
@@ -1208,6 +1441,9 @@ class ReconstructorOptions(Options):
     """
     If not None, gradients corresponding to measured diffraction pixels whose intensity
     is less than or equal to this value are set to 0 in reconstructors that support it.
+    The threshold uses the units of the supplied diffraction data. Comparisons use
+    the measured values, including any pedestal, before any detector-response offset
+    subtraction or gain correction.
     """
 
     forward_model_options: ForwardModelOptions = dataclasses.field(

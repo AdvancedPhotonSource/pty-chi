@@ -10,6 +10,7 @@ import numpy as np
 import tifffile
 import torch
 from torch import Tensor
+from torchvision.transforms.functional import gaussian_blur
 
 import ptychi.image_proc as ip
 import ptychi.maths as pmath
@@ -59,8 +60,23 @@ class Probe(dsbase.ReconstructParameter):
         if len(self.shape) != 4:
             raise ValueError("Probe tensor must be of shape (n_opr_modes, n_modes, h, w).")
 
+        self.pixel_size_m = options.pixel_size_m
+        self.pixel_size_aspect_ratio = options.pixel_size_aspect_ratio
         self.probe_power = options.power_constraint.probe_power
         self.orthogonalize_incoherent_modes_method = options.orthogonalize_incoherent_modes.method
+
+    def get_pixel_size_m(self, object_: object.Object) -> tuple[float, float]:
+        """Return the current pixel (height, width) in meters.
+
+        An unset width or width/height ratio inherits the corresponding live object value.
+        """
+        width = object_.pixel_size_m if self.pixel_size_m is None else self.pixel_size_m
+        aspect_ratio = (
+            object_.pixel_size_aspect_ratio
+            if self.pixel_size_aspect_ratio is None
+            else self.pixel_size_aspect_ratio
+        )
+        return width / aspect_ratio, width
 
     def shift(self, shifts: Tensor):
         """
@@ -130,6 +146,19 @@ class Probe(dsbase.ReconstructParameter):
 
     def get_spatial_shape(self):
         return self.shape[-2:]
+
+    def get_shape_on_object_grid(self, object_: object.Object) -> tuple[int, int]:
+        """Return the probe footprint (height, width) in native object pixels.
+
+        Divide each physical extent by the corresponding object pixel size, round to
+        the nearest pixel, and retain at least one pixel per axis.
+        """
+        height, width = self.get_spatial_shape()
+        pixel_height_m, pixel_width_m = self.get_pixel_size_m(object_)
+        return (
+            max(1, round(height * pixel_height_m / object_.pixel_height_m)),
+            max(1, round(width * pixel_width_m / object_.pixel_size_m)),
+        )
 
     def get_all_mode_intensity(
         self,
@@ -441,6 +470,24 @@ class Probe(dsbase.ReconstructParameter):
         mask = ip.gaussian_filter(mask, sigma=2, size=3).abs()
         data = data * mask
         self.set_data(data)
+
+    def smooth_probe(self):
+        """
+        Smooth the magnitude of the first OPR mode of every incoherent mode, keeping
+        its phase.
+        """
+        smoothing_constraint = self.options.smoothing_constraint
+        kernel_size = smoothing_constraint.kernel_size
+        probe = self.data.clone()
+        mag = torch.abs(probe[0])
+        if smoothing_constraint.method == enums.ProbeSmoothingMethods.GAUSSIAN:
+            mag = gaussian_blur(mag, kernel_size=kernel_size, sigma=smoothing_constraint.sigma)
+        elif smoothing_constraint.method == enums.ProbeSmoothingMethods.MEDIAN:
+            mag = ip.median_filter_2d(mag, window_size=kernel_size)
+        else:
+            raise ValueError(f"Unknown probe smoothing method: {smoothing_constraint.method}")
+        probe[0] = mag * torch.exp(1j * torch.angle(probe[0]))
+        self.set_data(probe)
 
     def center_probe(self):
         """

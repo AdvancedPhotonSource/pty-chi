@@ -16,17 +16,124 @@ from ptychi.propagate import (
     FourierPropagator,
     FresnelTransformPropagator
 )
-from ptychi.metrics import MSELossOfSqrt
+from ptychi.metrics import MSELossOfSqrt, validate_predicted_intensity
 import ptychi.image_proc as ip
-from ptychi.api.enums import ShiftOperators
+from ptychi.api.enums import NearFieldPropagators, ShiftOperators
 from ptychi.timing.timer_utils import timer
-from ptychi.utils import move_nested_tensors_to_device
+from ptychi.utils import move_nested_tensors_to_device, get_constrained_pixel_mask
 
 if TYPE_CHECKING:
     import ptychi.data_structures.parameter_group
     import ptychi.data_structures.base as dsbase
     
 logger = logging.getLogger(__name__)
+
+NEAR_FIELD_PROPAGATOR_CLASSES = {
+    NearFieldPropagators.ANGULAR_SPECTRUM: AngularSpectrumPropagator,
+    NearFieldPropagators.FRESNEL_TRANSFORM: FresnelTransformPropagator,
+}
+
+NEAR_FIELD_PROPAGATOR_CHOICE = (
+    "Choose ANGULAR_SPECTRUM if the pixel size is the detector pitch divided by "
+    "`simulated_intensity_binning_factor` U, or FRESNEL_TRANSFORM if it is "
+    "U * wavelength * abs(distance) / (N * detector pitch) on a wave grid of N pixels. "
+    "For a new setup, angular spectrum suits illumination that fills the detector, and the "
+    "Fresnel transform a probe that is compact relative to the detector."
+)
+
+
+def resolve_near_field_propagator(
+    parameters: WavefieldPropagatorParameters, propagator: NearFieldPropagators
+) -> NearFieldPropagators:
+    """Return the near-field propagator to use for the ``near_field_propagator`` option.
+
+    An explicit choice is returned unchanged. UNSELECTED returns the propagator that the
+    deprecated automatic selection picks: the Fresnel transform if the angular spectrum is
+    undersampled along either axis, and the angular spectrum otherwise.
+    """
+    propagator = NearFieldPropagators(propagator)
+    if propagator != NearFieldPropagators.UNSELECTED:
+        return propagator
+    # TODO: Remove the automatic selection in 2.8.0 (two releases after 2.6.0). UNSELECTED
+    # in the near field should then raise an error that includes NEAR_FIELD_PROPAGATOR_CHOICE.
+    if parameters.is_fresnel_transform_preferrable():
+        return NearFieldPropagators.FRESNEL_TRANSFORM
+    return NearFieldPropagators.ANGULAR_SPECTRUM
+
+
+def get_implied_detector_pitch_m(
+    parameters: WavefieldPropagatorParameters,
+    propagator: NearFieldPropagators,
+    binning_factor: int,
+) -> tuple[float, float]:
+    """Detector pitch in meters, ordered (y, x), that a near-field propagator implies for the
+    detector after summing ``binning_factor`` x ``binning_factor`` blocks of its output."""
+    propagator_class = NEAR_FIELD_PROPAGATOR_CLASSES[NearFieldPropagators(propagator)]
+    pitch_y, pitch_x = propagator_class.get_output_pixel_size_m(parameters)
+    return binning_factor * pitch_y, binning_factor * pitch_x
+
+
+def _format_lengths_m(lengths: tuple[float, float]) -> str:
+    """Format a (y, x) pair of lengths in meters, as one value when they are equal."""
+    if lengths[0] == lengths[1]:
+        return f"{lengths[0]:.6g} m"
+    return f"{lengths[0]:.6g} m (y) x {lengths[1]:.6g} m (x)"
+
+
+def _format_sampling_number(number: float) -> str:
+    """Format a sampling number to four significant digits, or more where needed to keep a
+    number below 1 from printing as 1."""
+    digits = 4
+    while number < 1 <= float(f"{number:.{digits}g}") and digits < 17:
+        digits += 1
+    return f"{number:.{digits}g}"
+
+
+def format_sampling_numbers(numbers: dict[str, float]) -> str:
+    """Format per-axis sampling numbers, keyed by ``"y"`` and ``"x"``, naming the axes."""
+    if len(numbers) == 2 and numbers["y"] == numbers["x"]:
+        return f"{_format_sampling_number(numbers['y'])} along both axes"
+    return " and ".join(
+        f"{_format_sampling_number(number)} along {axis}" for axis, number in numbers.items()
+    )
+
+
+def describe_near_field_undersampling(propagator: NearFieldPropagators) -> str:
+    """Say what a sampling number below 1 undersamples for a near-field propagator, and what
+    may follow."""
+    if NearFieldPropagators(propagator) == NearFieldPropagators.ANGULAR_SPECTRUM:
+        undersampled = (
+            "the angular-spectrum transfer function is undersampled above the spatial "
+            "frequency S / (2 * q)"
+        )
+    else:
+        undersampled = (
+            "the Fresnel input quadratic phase is undersampled farther than N * q / 2 from "
+            "the center"
+        )
+    return (
+        f"Along an axis where S is below 1, {undersampled}, and light can wrap around to the "
+        "opposite side of the simulated detector, depending on where the illumination lies "
+        "and how far it spreads."
+    )
+
+
+def get_implicit_near_field_propagator_warning(
+    parameters: WavefieldPropagatorParameters,
+    propagator: NearFieldPropagators,
+    binning_factor: int,
+) -> str:
+    """Deprecation warning for an UNSELECTED near-field propagator, naming the propagator
+    the automatic selection picked and the detector pitch it implies."""
+    pitch = get_implied_detector_pitch_m(parameters, propagator, binning_factor)
+    return (
+        "`forward_model_options.near_field_propagator` is UNSELECTED, so the near-field "
+        f"propagator was selected automatically: {propagator.name}, which implies a detector "
+        f"pitch of {_format_lengths_m(pitch)} (`simulated_intensity_binning_factor` = "
+        f"{binning_factor}). Automatic selection is deprecated and will be removed. Set "
+        f"`near_field_propagator` to {propagator.name} to keep this behavior. "
+        f"{NEAR_FIELD_PROPAGATOR_CHOICE}"
+    )
 
 
 @dataclasses.dataclass
@@ -131,6 +238,9 @@ class ForwardModel(torch.nn.Module):
 class PlanarPtychographyForwardModel(ForwardModel):
     @dataclasses.dataclass
     class PlanarPtychographyIntermediateVariables(IntermediateVariables):
+        detector_intensity: Tensor = None
+        """Detector-grid intensity after binning/crop/blur and before gain/offset."""
+
         positions: Tensor = None
         """Tensor of shape `[batch_size, 2]`, probe positions in the 
         current batch.
@@ -172,6 +282,8 @@ class PlanarPtychographyForwardModel(ForwardModel):
         diffraction_pattern_blur_sigma: Optional[float] = None,
         low_memory_mode: bool = False,
         shift_operator: ShiftOperators = ShiftOperators.AUTO,
+        simulated_intensity_binning_factor: int = 1,
+        near_field_propagator: NearFieldPropagators = NearFieldPropagators.UNSELECTED,
         *args,
         **kwargs,
     ) -> None:
@@ -217,12 +329,25 @@ class PlanarPtychographyForwardModel(ForwardModel):
         shift_operator : ShiftOperators
             AUTO selects full-object periodic sampling for near-field illumination
             exceeding 80% of both object dimensions on the probe grid.
+        simulated_intensity_binning_factor : int
+            The binning factor of the simulated intensity: the number of wave-grid
+            pixels per detector pixel along each axis. Each factor x factor block of
+            the propagated intensity is summed into one pixel, before any detector
+            cropping.
+        near_field_propagator : NearFieldPropagators
+            The free-space propagator at a finite propagation distance: ANGULAR_SPECTRUM
+            or FRESNEL_TRANSFORM. Must be UNSELECTED in the far field. UNSELECTED in the
+            near field selects one automatically, with a deprecation warning. The
+            detector pitch the propagator implies is logged at the DEBUG level, and a
+            warning is logged when the propagator is undersampled.
         """
         super().__init__(
             parameter_group, retain_intermediates=retain_intermediates, detector_size=detector_size, 
             *args, **kwargs
         )
+        self.simulated_intensity_binning_factor = int(simulated_intensity_binning_factor)
         self.low_mem_mode = low_memory_mode
+        self.detector_response = parameter_group.detector_response
 
         # This step is essential as it sets the variables to be attributes of
         # the forward modelobject. Only with this can these buffers be copied
@@ -240,25 +365,24 @@ class PlanarPtychographyForwardModel(ForwardModel):
             "preconditioner": {},
             "positions": {},
         }
-        self._resampling_geometry_key = None
         self._resampling_geometry = None
 
         self.wavelength_m = wavelength_m
         self.free_space_propagation_distance_m = free_space_propagation_distance_m
-        
+        self.near_field_propagator = NearFieldPropagators(near_field_propagator)
+        self._reported_propagator_parameters = None
+
         self.shift_operator = ShiftOperators(shift_operator)
         self._apply_subpixel_shifts_on_probe = apply_subpixel_shifts_on_probe
         self.subpixel_shift_all_probe_modes = subpixel_shift_all_probe_modes
         self.pad_for_shift = pad_for_shift
         
-        # Build free space propagator.
         self.free_space_propagator = None
         self.build_free_space_propagator()
-
-        # Build in-object (multislice) propagator.
         self.in_object_propagator = None
         self.in_object_prop_params = None
         self.build_in_object_propagator()
+        self._resampling_geometry_key = self._current_geometry_key()
 
         # Intermediate variables. Only used if retain_intermediate is True.
         self.intermediate_variables = self.PlanarPtychographyIntermediateVariables()
@@ -305,29 +429,12 @@ class PlanarPtychographyForwardModel(ForwardModel):
         self._apply_subpixel_shifts_on_probe = value
 
     @property
-    def probe_pixel_size_m(self) -> float:
-        value = self.probe.options.pixel_size_m
-        return self.object.pixel_size_m if value is None else value
-
-    @property
-    def probe_pixel_size_aspect_ratio(self) -> float:
-        value = self.probe.options.pixel_size_aspect_ratio
-        return self.object.options.pixel_size_aspect_ratio if value is None else value
-
-    @property
-    def probe_pixel_height_m(self) -> float:
-        return self.probe_pixel_size_m / self.probe_pixel_size_aspect_ratio
-
-    @property
-    def object_pixel_height_m(self) -> float:
-        return self.object.pixel_size_m / self.object.options.pixel_size_aspect_ratio
-
-    @property
     def probe_grid_object_shape(self) -> tuple[int, int]:
         native_h, native_w = self.object.lateral_shape
+        probe_pixel_height, probe_pixel_width = self.probe.get_pixel_size_m(self.object)
         return (
-            max(1, round(native_h * self.object_pixel_height_m / self.probe_pixel_height_m)),
-            max(1, round(native_w * self.object.pixel_size_m / self.probe_pixel_size_m)),
+            max(1, round(native_h * self.object.pixel_height_m / probe_pixel_height)),
+            max(1, round(native_w * self.object.pixel_size_m / probe_pixel_width)),
         )
 
     @property
@@ -340,27 +447,27 @@ class PlanarPtychographyForwardModel(ForwardModel):
     def resampling_enabled(self) -> bool:
         # Pixel geometry, rather than rounded shape alone, defines the identity
         # fast path. This preserves exact legacy behavior for inherited grids.
-        return not (
-            self.probe_pixel_size_m == self.object.pixel_size_m
-            and self.probe_pixel_height_m == self.object_pixel_height_m
+        return self.probe.get_pixel_size_m(self.object) != (
+            self.object.pixel_height_m, self.object.pixel_size_m,
         )
 
     def _current_geometry_key(self):
         return (
             tuple(self.object.lateral_shape),
             self.probe_grid_object_shape,
+            self.object.pixel_height_m,
             self.object.pixel_size_m,
-            self.object.options.pixel_size_aspect_ratio,
-            self.probe_pixel_size_m,
-            self.probe_pixel_size_aspect_ratio,
+            self.probe.get_pixel_size_m(self.object),
             tuple(self.probe.get_spatial_shape()),
         )
 
     def clear_resampling_caches(self):
-        if hasattr(self, "_resampling_caches"):
-            for cache in self._resampling_caches.values():
-                cache.clear()
-        self._resampling_geometry_key = self._current_geometry_key()
+        for cache in self._resampling_caches.values():
+            cache.clear()
+
+        # Populate geometry metadata only for the grid used by the propagators.
+        if self._resampling_geometry_key != self._current_geometry_key():
+            return
         native_shape = tuple(self.object.lateral_shape)
         target_shape = self.probe_grid_object_shape
         source_slices = []
@@ -391,13 +498,13 @@ class PlanarPtychographyForwardModel(ForwardModel):
 
     def _ensure_current_geometry(self):
         geometry_key = self._current_geometry_key()
-        if self._resampling_geometry_key != geometry_key:
-            self.clear_resampling_caches()
-            # Propagators contain pixel-geometry-dependent state.
-            if hasattr(self, "free_space_propagator"):
+        if self._resampling_geometry is None or self._resampling_geometry_key != geometry_key:
+            # A workflow may change the geometry and move the model before its next forward pass.
+            with self.probe.tensor.data.device:
                 self.build_free_space_propagator()
-            if hasattr(self, "in_object_propagator"):
                 self.build_in_object_propagator()
+            self._resampling_geometry_key = geometry_key
+            self.clear_resampling_caches()
 
     def _apply(self, fn):
         result = super()._apply(fn)
@@ -680,6 +787,29 @@ class PlanarPtychographyForwardModel(ForwardModel):
             if self.wavelength_m is None:
                 raise ValueError("Wavelength must be given when the object is multislice.")
             
+        factor = self.simulated_intensity_binning_factor
+        if factor < 1:
+            raise ValueError(
+                f"`simulated_intensity_binning_factor` must be at least 1, got {factor}."
+            )
+        if factor > 1:
+            probe_shape = tuple(self.probe.get_spatial_shape())
+            if probe_shape[0] % factor or probe_shape[1] % factor:
+                raise ValueError(
+                    f"The probe shape {probe_shape} must be divisible by "
+                    f"`simulated_intensity_binning_factor` ({factor})."
+                )
+            binned_shape = self.binned_wave_shape(probe_shape)
+            if self.detector_size is not None and (
+                self.detector_size[0] > binned_shape[0] or self.detector_size[1] > binned_shape[1]
+            ):
+                raise ValueError(
+                    f"With `simulated_intensity_binning_factor` = {factor}, the probe shape "
+                    f"{probe_shape} bins to {binned_shape}, smaller than the detector "
+                    f"{tuple(self.detector_size)}. Supply a probe of at least {factor} times "
+                    "the detector size."
+                )
+
         if (self.resolved_shift_operator == ShiftOperators.PATCH
                 and self.free_space_propagation_distance_m < torch.inf and not self.pad_for_shift):
             logger.warning(
@@ -700,35 +830,79 @@ class PlanarPtychographyForwardModel(ForwardModel):
     def build_in_object_propagator(self):
         if not self.object.is_multislice:
             return
+        pixel_height_m, pixel_width_m = self.probe.get_pixel_size_m(self.object)
         self.in_object_prop_params = WavefieldPropagatorParameters.create_simple(
             wavelength_m=self.wavelength_m,
             width_px=self.probe.shape[-1],
             height_px=self.probe.shape[-2],
-            pixel_width_m=self.probe_pixel_size_m,
-            pixel_height_m=self.probe_pixel_height_m,
+            pixel_width_m=pixel_width_m,
+            pixel_height_m=pixel_height_m,
             propagation_distance_m=self.object.slice_spacings.data[0],
         )
         self.in_object_propagator = AngularSpectrumPropagator(self.in_object_prop_params)
         
     def build_free_space_propagator(self):
         if self.free_space_propagation_distance_m == torch.inf:
+            if self.near_field_propagator != NearFieldPropagators.UNSELECTED:
+                raise ValueError(
+                    "`near_field_propagator` applies only at a finite propagation distance. "
+                    "Leave it UNSELECTED for far-field data."
+                )
             self.free_space_propagator = FourierPropagator()
         else:
+            pixel_height_m, pixel_width_m = self.probe.get_pixel_size_m(self.object)
             params = WavefieldPropagatorParameters.create_simple(
                 wavelength_m=self.wavelength_m,
                 width_px=self.probe.shape[-1],
                 height_px=self.probe.shape[-2],
-                pixel_width_m=self.probe_pixel_size_m,
-                pixel_height_m=self.probe_pixel_height_m,
+                pixel_width_m=pixel_width_m,
+                pixel_height_m=pixel_height_m,
                 propagation_distance_m=self.free_space_propagation_distance_m,
             )
             # TODO: AngularSpectrumPropagator uses analytical transfer function. Using the FFT
             # of real-space impulse response might offer better sampling for large propagation distances.
-            if params.is_fresnel_transform_preferrable():
-                self.free_space_propagator = FresnelTransformPropagator(params)
-            else:
-                self.free_space_propagator = AngularSpectrumPropagator(params)
-                
+            propagator = resolve_near_field_propagator(params, self.near_field_propagator)
+            self.free_space_propagator = NEAR_FIELD_PROPAGATOR_CLASSES[propagator](params)
+            self.report_near_field_propagator(params, propagator)
+
+    def report_near_field_propagator(
+        self, parameters: WavefieldPropagatorParameters, propagator: NearFieldPropagators
+    ) -> None:
+        """Log the detector pitch and sampling number of the near-field propagator, and warn
+        about an automatic selection or an undersampled propagator, once per geometry."""
+        if parameters == self._reported_propagator_parameters:
+            return
+        self._reported_propagator_parameters = parameters
+        factor = self.simulated_intensity_binning_factor
+        if self.near_field_propagator == NearFieldPropagators.UNSELECTED:
+            logger.warning(
+                get_implicit_near_field_propagator_warning(parameters, propagator, factor)
+            )
+        propagator_class = NEAR_FIELD_PROPAGATOR_CLASSES[propagator]
+        grid = f"{parameters.height_px} x {parameters.width_px}"
+        pixel_size = (parameters.pixel_height_m, parameters.pixel_width_m)
+        pitch = get_implied_detector_pitch_m(parameters, propagator, factor)
+        numbers = dict(zip("yx", propagator_class.get_sampling_numbers(parameters)))
+        sampling_number = (
+            "S = N * q**2 / (wavelength * abs(distance)), with the simulated detector pitch "
+            f"q = {_format_lengths_m(propagator_class.get_output_pixel_size_m(parameters))},"
+        )
+        logger.debug(
+            f"Near-field propagation uses {propagator.name} on a {grid} wave grid with pixel "
+            f"size {_format_lengths_m(pixel_size)}; with `simulated_intensity_binning_factor` "
+            f"= {factor} this implies a detector pitch of {_format_lengths_m(pitch)}, and the "
+            f"sampling number {sampling_number} is {format_sampling_numbers(numbers)}."
+        )
+        undersampled = propagator_class.get_undersampled_axes(parameters)
+        if undersampled:
+            logger.warning(
+                f"The {propagator.name} sampling number {sampling_number} is below 1 on the "
+                f"{grid} wave grid: {format_sampling_numbers(undersampled)}. "
+                f"{describe_near_field_undersampling(propagator)} "
+                "`ptychi.utils.get_suggested_wave_grid_size` gives the smallest wave grid "
+                "with S of at least 1 at the detector pitch."
+            )
+
     def extract_object_patches(self, indices: Tensor) -> Tensor:
         object_on_probe_grid = self.get_probe_grid_object()
         positions = self.probe_positions.tensor[indices]
@@ -789,14 +963,13 @@ class PlanarPtychographyForwardModel(ForwardModel):
             return unique_probes
         if first_mode_only is None:
             first_mode_only = not self.subpixel_shift_all_probe_modes
-        orig_shape = unique_probes.shape
         fractional_shifts = self.get_probe_grid_position_data()[2][indices]
         
         if first_mode_only:
             unique_probe_to_shift = unique_probes[..., 0, :, :]
         else:
-            unique_probe_to_shift = unique_probes.reshape(unique_probes.shape[0] * unique_probes.shape[1], *unique_probes.shape[2:])
-            fractional_shifts = fractional_shifts.repeat_interleave(unique_probes.shape[1], dim=0)
+            # The modes share their position's shift, which shift_images broadcasts.
+            unique_probe_to_shift = unique_probes
 
         unique_probe_shifted = ip.shift_images(
             unique_probe_to_shift, 
@@ -809,7 +982,7 @@ class PlanarPtychographyForwardModel(ForwardModel):
         if first_mode_only:
             unique_probes = torch.cat([unique_probe_shifted[..., None, :, :], unique_probes[..., 1:, :, :]], dim=-3)
         else:
-            unique_probes = unique_probe_shifted.reshape(orig_shape)
+            unique_probes = unique_probe_shifted
         return unique_probes
         
     @timer()
@@ -915,12 +1088,13 @@ class PlanarPtychographyForwardModel(ForwardModel):
         Tensor
             The wavefield propagated to the next slice.
         """
+        pixel_height_m, pixel_width_m = self.probe.get_pixel_size_m(self.object)
         self.in_object_prop_params = WavefieldPropagatorParameters.create_simple(
             wavelength_m=self.wavelength_m,
             width_px=self.probe.shape[-1],
             height_px=self.probe.shape[-2],
-            pixel_width_m=self.probe_pixel_size_m,
-            pixel_height_m=self.probe_pixel_height_m,
+            pixel_width_m=pixel_width_m,
+            pixel_height_m=pixel_height_m,
             propagation_distance_m=self.object.slice_spacings.data[slice_index],
         )
         self.in_object_propagator.update(self.in_object_prop_params)
@@ -948,12 +1122,13 @@ class PlanarPtychographyForwardModel(ForwardModel):
         """
         if slice_index == 0:
             return psi
+        pixel_height_m, pixel_width_m = self.probe.get_pixel_size_m(self.object)
         self.in_object_prop_params = WavefieldPropagatorParameters.create_simple(
             wavelength_m=self.wavelength_m,
             width_px=self.probe.shape[-1],
             height_px=self.probe.shape[-2],
-            pixel_width_m=self.probe_pixel_size_m,
-            pixel_height_m=self.probe_pixel_height_m,
+            pixel_width_m=pixel_width_m,
+            pixel_height_m=pixel_height_m,
             propagation_distance_m=self.object.slice_spacings.data[slice_index - 1],
         )
         self.in_object_propagator.update(self.in_object_prop_params)
@@ -970,18 +1145,91 @@ class PlanarPtychographyForwardModel(ForwardModel):
         elif isinstance(self.probe, ptychi.data_structures.probe.SynthesisDictLearnProbe):
             self.probe.generate()
             
-    def blur_diffraction_patterns(self, y: Tensor) -> Tensor:
+    def blur_diffraction_patterns(self, y: Tensor, adjoint: bool = False) -> Tensor:
         """
-        Blur the diffraction patterns.
+        Blur the diffraction patterns as detector images, with the coordinate origin at
+        the center. Corner-ordered (far-field) patterns are shifted to the center, blurred
+        and shifted back. The shifts are permutations, so the adjoint has the same form.
         """
         if self.diffraction_pattern_blur_sigma is None:
             return y
+        sigma = self.diffraction_pattern_blur_sigma
+        shifted = self.free_space_propagator.is_coordinate_shifted
+        if shifted:
+            y = torch.fft.fftshift(y, dim=(-2, -1))
         y = ip.gaussian_filter(
-            y, 
-            sigma=self.diffraction_pattern_blur_sigma,
-            size=round(self.diffraction_pattern_blur_sigma * 10) + 1
+            y,
+            sigma=sigma,
+            # Odd for every sigma; equals round(10 * sigma) + 1 whenever that is odd.
+            size=2 * round(5 * sigma) + 1,
+            adjoint=adjoint,
         )
+        if shifted:
+            y = torch.fft.ifftshift(y, dim=(-2, -1))
         return y
+
+    def apply_detector_response(self, y: Tensor) -> Tensor:
+        """Apply the shared affine detector response to detector-sized intensities."""
+        if self.detector_response.optimizable:
+            self.intermediate_variables.detector_intensity = y.detach()
+        if self.detector_response.is_identity:
+            return y
+        return y * self.detector_response.gain + self.detector_response.offset
+
+    def binned_wave_shape(self, wave_shape: tuple[int, int]) -> tuple[int, int]:
+        """Shape of a wave-grid image after binning the simulated intensity, before cropping."""
+        factor = self.simulated_intensity_binning_factor
+        return wave_shape[0] // factor, wave_shape[1] // factor
+
+    def map_intensity_to_detector(self, intensity: Tensor, include_offset: bool = True) -> Tensor:
+        """Map wave-grid intensity to detector pixels: bin, crop, blur, gain, offset.
+
+        Both grids use the propagator's output ordering. Binning sums each F x F block of
+        wave-grid pixels, where F is ``simulated_intensity_binning_factor``.
+        With include_offset=False this applies only the linear part, also used
+        for intensity perturbations.
+        """
+        y = ip.sum_bin_2d(intensity, self.simulated_intensity_binning_factor)
+        y = self.blur_diffraction_patterns(self.conform_to_detector_size(y))
+        if include_offset:
+            return self.apply_detector_response(y)
+        if not self.detector_response.is_identity:
+            y = y * self.detector_response.gain
+        return y
+
+    def detector_crop_adjoint(self, y: Tensor, wave_shape: tuple[int, int]) -> Tensor:
+        """Zero-insert detector pixels into a larger grid in the propagator's output ordering.
+
+        This is the exact transpose of conform_to_detector_size, including
+        mixed odd/even dimensions. Pixels outside the detector receive zero.
+        With simulated-intensity binning, pass the binned wave shape
+        (see binned_wave_shape), which conform_to_detector_size crops from.
+        """
+        if tuple(y.shape[-2:]) == tuple(wave_shape):
+            return y
+        h, w = y.shape[-2:]
+        top, left = wave_shape[0] // 2 - h // 2, wave_shape[1] // 2 - w // 2
+        padding = (left, wave_shape[1] - w - left, top, wave_shape[0] - h - top)
+        if not self.free_space_propagator.is_coordinate_shifted:
+            return torch.nn.functional.pad(y, padding)
+        result = torch.nn.functional.pad(torch.fft.fftshift(y, dim=(-2, -1)), padding)
+        return torch.fft.ifftshift(result, dim=(-2, -1))
+
+    def intensity_to_detector_adjoint(self, gradient: Tensor, wave_shape: tuple[int, int]) -> Tensor:
+        """Pull a real detector-intensity gradient back to the wave intensity.
+
+        For y = m * B(C(S(I))) + b this is S* C* B* (m * gradient), where S sums
+        the blocks of simulated-intensity binning and S* repeats each value over
+        its block.
+        The offset has zero derivative with respect to wave intensity. B* includes
+        the transpose of replicated-edge padding, differing from forward blur at
+        the boundaries.
+        """
+        if not self.detector_response.is_identity:
+            gradient = gradient * self.detector_response.gain
+        gradient = self.blur_diffraction_patterns(gradient, adjoint=True)
+        gradient = self.detector_crop_adjoint(gradient, self.binned_wave_shape(wave_shape))
+        return ip.sum_bin_2d(gradient, self.simulated_intensity_binning_factor, adjoint=True)
 
     @timer()
     def forward(self, indices: Tensor, return_object_patches: bool = False) -> Tensor:
@@ -1018,8 +1266,7 @@ class PlanarPtychographyForwardModel(ForwardModel):
         # Sum along probe modes
         y = y.sum(1)
         
-        y = self.conform_to_detector_size(y)
-        y = self.blur_diffraction_patterns(y)
+        y = self.map_intensity_to_detector(y)
 
         returns = [y]
         if return_object_patches:
@@ -1031,6 +1278,7 @@ class PlanarPtychographyForwardModel(ForwardModel):
 
     @timer()        
     def conform_to_detector_size(self, y: Tensor) -> Tensor:
+        """Crop about the coordinate origin in the propagator's output ordering."""
         if (
             self.detector_size is None
         ) or (
@@ -1041,6 +1289,8 @@ class PlanarPtychographyForwardModel(ForwardModel):
             raise ValueError(
                 f"Detector size ({self.detector_size}) should not be larger than the probe size ({y.shape[-2:]})."
             )
+        if not self.free_space_propagator.is_coordinate_shifted:
+            return ip.central_crop(y, self.detector_size)
         y = torch.fft.fftshift(y, dim=(-2, -1))
         y = ip.central_crop(y, self.detector_size)
         y = torch.fft.ifftshift(y, dim=(-2, -1))
@@ -1087,8 +1337,7 @@ class PlanarPtychographyForwardModel(ForwardModel):
             
             y = y + psi_far[..., 0, :, :].abs() ** 2
 
-        y = self.conform_to_detector_size(y)
-        y = self.blur_diffraction_patterns(y)
+        y = self.map_intensity_to_detector(y)
 
         # `self.intermediate_variables.shifted_unique_probes` is now a list of `n_modes * n_slices`
         # tensors. We concatenate the modes for each slice so that it becomes a list of `n_slices`
@@ -1108,28 +1357,7 @@ class PlanarPtychographyForwardModel(ForwardModel):
 
     @timer()
     def post_differentiation_hook(self, indices, y_true, **kwargs):
-        self.compensate_for_fft_scaler()
         self.scale_gradients(y_true)
-
-    @timer()        
-    def compensate_for_fft_scaler(self):
-        """
-        Compensate for the scaling of the FFT. If the normalization of FFT is "ortho",
-        nothing is done. If the normalization is "backward" (default in `torch.fft`),
-        all gradients are scaled by 1 / sqrt(N).
-        """
-        if (
-            isinstance(self.object, ptychi.data_structures.object.DIPObject) or 
-            isinstance(self.probe, ptychi.data_structures.probe.DIPProbe)
-        ):
-            return
-        if not isinstance(self.free_space_propagator, FourierPropagator):
-            return
-        if self.free_space_propagator.norm == "backward" or self.free_space_propagator.norm is None:
-            factor = self.probe.shape[-2] * self.probe.shape[-1]
-            for var in self.optimizable_parameters:
-                if var.get_grad() is not None:
-                    var.set_grad(var.get_grad() / factor)
 
     @timer()
     def scale_gradients(self, patterns):
@@ -1172,30 +1400,38 @@ class PlanarPtychographyForwardModel(ForwardModel):
         ):
             return
         # Directly modify the gradients here. Tensor.register_hook has memory leak issue.
-        if self.object.optimizable:
+        object_grad = self.object.get_grad() if self.object.optimizable else None
+        if object_grad is not None:
             self.object.set_grad(
-                self.object.get_grad()
+                object_grad
                 / self.probe.get_all_mode_intensity().max()
                 * patterns.numel()
             )
         # Assuming (obj_patches.abs() ** 2).max() == 1.0
-        if self.probe.optimizable:
+        probe_grad = self.probe.get_grad() if self.probe.optimizable else None
+        if probe_grad is not None:
             self.probe.set_grad(
-                self.probe.get_grad() * (
+                probe_grad * (
                     patterns.numel() / len(patterns)
                 )
             )
             
-        if self.probe_positions.optimizable:
+        probe_positions_grad = (
+            self.probe_positions.get_grad() if self.probe_positions.optimizable else None
+        )
+        if probe_positions_grad is not None:
             self.probe_positions.set_grad(
-                self.probe_positions.get_grad() * (
+                probe_positions_grad * (
                     patterns.numel() / len(patterns)
                 )
             )
             
-        if self.opr_mode_weights.optimizable:
+        opr_mode_weights_grad = (
+            self.opr_mode_weights.get_grad() if self.opr_mode_weights.optimizable else None
+        )
+        if opr_mode_weights_grad is not None:
             self.opr_mode_weights.set_grad(
-                self.opr_mode_weights.get_grad() * (
+                opr_mode_weights_grad * (
                     patterns.numel() / len(patterns)
                 )
             )
@@ -1214,102 +1450,196 @@ class NoiseModel(torch.nn.Module):
         self.valid_pixel_mask = valid_pixel_mask
         self.exclude_measured_pixels_below = exclude_measured_pixels_below
         
-    def nll(self, y_pred: Tensor, y_true: Tensor) -> Tensor:
+    def nll(self, y_pred: Tensor, y_true: Tensor, reduction: str = "mean") -> Tensor:
         """
         Calculate the negative log-likelihood.
         """
         raise NotImplementedError
 
+    def project_to_propagated_magnitude_constraint(
+        self,
+        psi: Tensor,
+        actual_pattern_intensity: Tensor,
+        constrained_pixel_mask: Optional[Tensor] = None,
+        *,
+        forward_model: Optional[PlanarPtychographyForwardModel] = None,
+    ) -> Tensor:
+        """
+        Project the propagated exit wave onto the measured intensity constraint.
+
+        With no blur, the target wave intensity is
+        max((data - offset) / gain, 0). Phase and relative mode amplitudes
+        are preserved. Masked and unmeasured pixels remain unchanged.
+        Data below the offset project to zero intensity. The crop adjoint embeds
+        detector pixels in the wave grid using the propagator's output ordering.
+        A fixed identity response on a matching grid retains the historical 1e-7
+        amplitude stabilization, including its zero-wave behavior. Other
+        cases use exact norm replacement, choosing the first mode's phase
+        as zero when the input wave vanishes. With simulated-intensity binning, every
+        wave pixel of a detector pixel's block is scaled by the same factor, so
+        the summed block intensity matches the target; a vanishing block puts
+        the target evenly into the first mode. Blur requires LSQML or autodiff.
+
+        Parameters
+        ----------
+        psi : Tensor
+            Complex detector-plane wave, shaped (batch, incoherent_modes, H, W).
+        actual_pattern_intensity : Tensor
+            Measured intensities, shaped (batch, detector_height, detector_width).
+        constrained_pixel_mask : Tensor, optional
+            If given, only pixels where this mask is True are constrained. Other pixels
+            are left unchanged from `psi`. Defaults to the noise model's valid-pixel
+            mask combined with its measured-intensity threshold.
+        forward_model : PlanarPtychographyForwardModel, optional
+            Supplies detector response and crop geometry for the projection.
+            If omitted, measurements must be on the wave grid and are assumed
+            to have no blur, gain or offset correction, or crop.
+
+        Returns
+        -------
+        Tensor
+            Exit wave with the measured total intensity, or the inverse-response
+            intensity when a response map is present, on constrained detector pixels.
+        """
+
+        wave_shape = psi.shape[-2:]
+        same_grid = wave_shape == actual_pattern_intensity.shape[-2:]
+        target = actual_pattern_intensity
+        identity_response = True
+        factor = getattr(forward_model, "simulated_intensity_binning_factor", 1)
+        if forward_model is not None:
+            if forward_model.diffraction_pattern_blur_sigma is not None:
+                raise ValueError(
+                    "Magnitude projection requires diffraction_pattern_blur_sigma=None. "
+                    "Use LSQML or autodiff for blur."
+                )
+            response = forward_model.detector_response
+            identity_response = response.is_identity
+            if not identity_response:
+                target = (target - response.offset) / response.gain
+        elif not same_grid:
+            raise ValueError(
+                "Pass forward_model to magnitude projection when detector and wave grids differ."
+            )
+        target = target.clamp_min(0)
+        mask = (
+            get_constrained_pixel_mask(
+                self.valid_pixel_mask, self.exclude_measured_pixels_below,
+                actual_pattern_intensity,
+            )
+            if constrained_pixel_mask is None else constrained_pixel_mask
+        )
+        if forward_model is not None:
+            binned_shape = (wave_shape[0] // factor, wave_shape[1] // factor)
+            target = forward_model.detector_crop_adjoint(target, binned_shape)
+            mask = forward_model.detector_crop_adjoint(mask, binned_shape)
+        intensity = ip.sum_bin_2d(psi.abs().square().sum(1), factor)
+        if identity_response and same_grid:
+            # Preserve the original same-grid amplitude stabilization.
+            psi_prime = (
+                psi / (intensity.sqrt()[:, None] + 1e-7) * (target + 1e-7).sqrt()[:, None]
+            )
+        else:
+            scale = (target / torch.where(intensity > 0, intensity, 1)).sqrt()
+            psi_prime = psi * ip.sum_bin_2d(scale, factor, adjoint=True)[:, None]
+            # A zero wave has no phase; choose the first mode to satisfy the norm.
+            psi_prime[:, 0] = torch.where(
+                ip.sum_bin_2d(intensity > 0, factor, adjoint=True),
+                psi_prime[:, 0],
+                ip.sum_bin_2d((target / factor**2).sqrt(), factor, adjoint=True),
+            )
+        mask = ip.sum_bin_2d(mask, factor, adjoint=True)
+        return torch.where(mask[:, None] if mask.ndim == 3 else mask, psi_prime, psi)
+
     def backward(self, *args, **kwargs):
         raise NotImplementedError
 
-    @staticmethod
-    def get_constrained_pixel_mask(
-        valid_pixel_mask: Optional[Tensor],
-        exclude_measured_pixels_below: Optional[float],
-        y_true: Tensor,
-    ) -> Tensor:
-        constrained_pixel_mask = torch.ones_like(y_true, dtype=torch.bool)
-        if valid_pixel_mask is not None:
-            constrained_pixel_mask = valid_pixel_mask.to(y_true.device)
-            constrained_pixel_mask = constrained_pixel_mask.unsqueeze(0).expand(
-                y_true.shape[0], -1, -1
-            )
-        if exclude_measured_pixels_below is not None:
-            constrained_pixel_mask = torch.logical_and(
-                constrained_pixel_mask,
-                y_true > exclude_measured_pixels_below,
-            )
-        return constrained_pixel_mask
+    def backward_to_intensity(self, y_pred: Tensor, y_true: Tensor) -> Tensor:
+        """Return the masked, unnormalized NLL derivative on the detector grid."""
+        raise NotImplementedError
 
     @timer()
-    def conform_to_exit_wave_size(
-        self, 
-        y_pred: Tensor, 
-        y_true: Tensor, 
-        valid_pixel_mask: Tensor,
-        psi_shape: tuple[int, int], 
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        if psi_shape[-2] != y_pred.shape[-2] or psi_shape[-1] != y_pred.shape[-1]:
-            y_pred = torch.fft.fftshift(y_pred, dim=(-2, -1))
-            y_true = torch.fft.fftshift(y_true, dim=(-2, -1))
-            y_pred = ip.central_crop_or_pad(y_pred, psi_shape[-2:])
-            y_true = ip.central_crop_or_pad(y_true, psi_shape[-2:])
-            y_pred = torch.fft.ifftshift(y_pred, dim=(-2, -1))
-            y_true = torch.fft.ifftshift(y_true, dim=(-2, -1))
-            if valid_pixel_mask is not None:
-                valid_pixel_mask = torch.fft.fftshift(valid_pixel_mask, dim=(-2, -1))
-                valid_pixel_mask = ip.central_crop_or_pad(valid_pixel_mask, psi_shape[-2:])
-                valid_pixel_mask = torch.fft.ifftshift(valid_pixel_mask, dim=(-2, -1))
-        return y_pred, y_true, valid_pixel_mask
+    def backward_to_psi_far(
+        self,
+        y_pred: Tensor,
+        y_true: Tensor,
+        psi_far: Tensor,
+        *,
+        forward_model: Optional[PlanarPtychographyForwardModel] = None,
+    ) -> Tensor:
+        """Return the unnormalized Wirtinger NLL gradient of the detector wave.
+
+        For I=sum_j|psi_j|^2 and y=m*B(C(S(I)))+b, compose the masked likelihood
+        derivative with the detector Jacobian adjoint:
+        dL/dpsi_j* = psi_j * S* C* B* (m * dL/dy).
+        The offset enters through y_pred and has zero derivative with respect to psi.
+        Binning, crop, blur, gain and their coordinate conventions are supplied by
+        forward_model. The noise model owns this complete chain-rule calculation.
+
+        Omitting forward_model assumes an identity detector on the wave grid.
+        Pass it whenever prediction includes binning, cropping, blur or a response map.
+        The return value has the shape of psi_far, including its probe-mode
+        dimension, and uses the noise model's usual denominator stabilization.
+        """
+        gradient = self.backward_to_intensity(y_pred, y_true)
+        if forward_model is not None:
+            gradient = forward_model.intensity_to_detector_adjoint(
+                gradient, psi_far.shape[-2:]
+            )
+        elif tuple(gradient.shape[-2:]) != tuple(psi_far.shape[-2:]):
+            raise ValueError(
+                "Pass forward_model to backward_to_psi_far when detector and wave grids differ."
+            )
+        return gradient[:, None] * psi_far
 
 
-class GaussianNoiseModel(NoiseModel):
+class MagnitudeMeanSquaredNoiseModel(NoiseModel):
+    """Mean squared amplitude residual for intensity inputs.
+
+    The NLL is MSE(sqrt(y_pred + 1e-7), sqrt(y_true + 1e-7)), with the
+    requested reduction. Callers select constrained pixels before evaluation.
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.loss_function = MSELossOfSqrt()
+
+    def nll(self, y_pred: Tensor, y_true: Tensor, reduction: str = "mean") -> Tensor:
+        validate_predicted_intensity(y_pred)
+        return torch.nn.functional.mse_loss(
+            torch.sqrt(y_pred + self.loss_function.eps),
+            torch.sqrt(y_true + self.loss_function.eps),
+            reduction=reduction,
+        )
+
+
+class GaussianNoiseModel(MagnitudeMeanSquaredNoiseModel):
     def __init__(self, sigma: float = 0.5, eps: float = 1e-9, *args, **kwargs) -> None:
         super().__init__(eps=eps, *args, **kwargs)
         self.noise_statistics = "gaussian"
         self.sigma = sigma
-        self.loss_function = MSELossOfSqrt()
 
-    def nll(self, y_pred: Tensor, y_true: Tensor) -> Tensor:
+    def nll(self, y_pred: Tensor, y_true: Tensor, reduction: str = "mean") -> Tensor:
         # This is averaged over all pixels, so it differs from Eq. 11a in Odstrcil (2018)
         # by a factor of 1 / y_pred.numel().
-        loss = self.loss_function(y_pred, y_true) / self.sigma**2 * 0.5
-        return loss
+        return super().nll(y_pred, y_true, reduction=reduction) / self.sigma**2 * 0.5
 
 
 class PtychographyGaussianNoiseModel(GaussianNoiseModel):
     def __init__(self, sigma: float = 0.5, eps: float = 1e-9, *args, **kwargs) -> None:
         super().__init__(sigma=sigma, eps=eps, *args, **kwargs)
 
-    @timer()
-    def backward_to_psi_far(self, y_pred, y_true, psi_far):
-        """
-        Compute the gradient of the NLL with respect to far field wavefront:
-        $g = \frac{\partial L}{\partial \psi_{far}}$.
-        
-        When `self.valid_pixel_mask` is not None, pixels of the gradient `g` where the
-        mask is False are set to 0. When `self.exclude_measured_pixels_below` is not
-        None, gradients at pixels with measured intensities less than or equal to that
-        threshold are also set to 0.
-        """
-        # Shape of g:       (batch_size, h, w)
-        # Shape of psi_far: (batch_size, n_probe_modes, h, w)
-        y_pred, y_true, valid_pixel_mask = self.conform_to_exit_wave_size(
-            y_pred, y_true, self.valid_pixel_mask, psi_far.shape[-2:]
+    def backward_to_intensity(self, y_pred, y_true):
+        """Unnormalized NLL derivative on the measured detector-intensity grid."""
+        mask = get_constrained_pixel_mask(
+            self.valid_pixel_mask,
+            self.exclude_measured_pixels_below, y_true,
         )
-        constrained_pixel_mask = self.get_constrained_pixel_mask(
-            valid_pixel_mask,
-            self.exclude_measured_pixels_below,
-            y_true,
-        )
-        g = 1 - torch.sqrt(y_true) / (torch.sqrt(y_pred) + self.eps)  # Eq. 12b
-
-        g[torch.logical_not(constrained_pixel_mask)] = 0
-            
+        validate_predicted_intensity(y_pred[mask])
+        g = 1 - torch.sqrt(y_true) / (torch.sqrt(y_pred) + self.eps)
+        g = torch.where(mask, g, 0)
         w = 1 / (2 * self.sigma) ** 2
-        g = 2 * w * g[:, None, :, :] * psi_far
-        return g
+        return 2 * w * g
 
 
 class PoissonNoiseModel(NoiseModel):
@@ -1318,10 +1648,13 @@ class PoissonNoiseModel(NoiseModel):
         self.noise_statistics = "poisson"
         self.loss_function = torch.nn.PoissonNLLLoss(log_input=False)
 
-    def nll(self, y_pred: Tensor, y_true: Tensor) -> Tensor:
+    def nll(self, y_pred: Tensor, y_true: Tensor, reduction: str = "mean") -> Tensor:
         # This is averaged over all pixels, so it differs from Eq. 11a in Odstrcil (2018)
         # by a factor of 1 / y_pred.numel().
-        loss = self.loss_function(y_pred, y_true)
+        validate_predicted_intensity(y_pred)
+        loss = torch.nn.functional.poisson_nll_loss(
+            y_pred, y_true, log_input=False, eps=self.loss_function.eps, reduction=reduction
+        )
         return loss
 
 
@@ -1329,20 +1662,12 @@ class PtychographyPoissonNoiseModel(PoissonNoiseModel):
     def __init__(self, eps: float = 1e-6, *args, **kwargs) -> None:
         super().__init__(eps=eps, *args, **kwargs)
 
-    @timer()
-    def backward_to_psi_far(self, y_pred: Tensor, y_true: Tensor, psi_far: Tensor):
-        """
-        Compute the gradient of the NLL with respect to far field wavefront.
-        """
-        y_pred, y_true, valid_pixel_mask = self.conform_to_exit_wave_size(
-            y_pred, y_true, self.valid_pixel_mask, psi_far.shape[-2:]
+    def backward_to_intensity(self, y_pred, y_true):
+        """Unnormalized NLL derivative on the measured detector-intensity grid."""
+        mask = get_constrained_pixel_mask(
+            self.valid_pixel_mask,
+            self.exclude_measured_pixels_below, y_true,
         )
-        constrained_pixel_mask = self.get_constrained_pixel_mask(
-            valid_pixel_mask,
-            self.exclude_measured_pixels_below,
-            y_true,
-        )
-        g = 1 - y_true / (y_pred + self.eps)  # Eq. 12b
-        g[torch.logical_not(constrained_pixel_mask)] = 0
-        g = g[:, None, :, :] * psi_far
-        return g
+        validate_predicted_intensity(y_pred[mask])
+        g = 1 - y_true / (y_pred + self.eps)
+        return torch.where(mask, g, 0)

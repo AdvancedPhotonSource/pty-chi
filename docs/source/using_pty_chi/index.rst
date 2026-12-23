@@ -8,7 +8,7 @@ Using Pty-chi
    task
    workflows
    options
-   custom_forward_models
+   customization
    io
    initialization_recommendations
    position_mapping

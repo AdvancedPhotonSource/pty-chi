@@ -50,7 +50,7 @@ def make_data(probe_size, scan, step, seed=0):
     for i, p in enumerate(pos):
         y0, x0 = np.round(p + origin - probe_size / 2).astype(int)
         psi = probe * obj[y0 : y0 + probe_size, x0 : x0 + probe_size]
-        data[i] = np.abs(np.fft.fftshift(np.fft.fft2(psi))) ** 2
+        data[i] = np.abs(np.fft.fftshift(np.fft.fft2(psi, norm="ortho"))) ** 2
     pos_round = np.round(pos)
     return data, probe[None, None], pos_round
 

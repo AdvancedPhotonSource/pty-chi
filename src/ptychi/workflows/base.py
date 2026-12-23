@@ -95,6 +95,8 @@ class BaseWorkflow(ABC):
         self.valid_pixel_mask = cpu_data.valid_pixel_mask
         self.task_options = self._copy_task_options()
 
+    # TODO: Remove support for passing workflow data through task options in 2.7.0,
+    # including the legacy data-field handling in _copy_task_options.
     def _resolve_workflow_data(
         self,
         *,
@@ -182,15 +184,16 @@ class BaseWorkflow(ABC):
             if option_value is not None:
                 warnings.warn(
                     f"`{option_path}` is deprecated and was ignored because "
-                    f"`{kwarg_name}` was supplied to the workflow.",
+                    f"`{kwarg_name}` was supplied to the workflow. "
+                    "Support for passing workflow data through task options will be removed in 2.7.0.",
                     DeprecationWarning,
                     stacklevel=4,
                 )
             resolved_value = value
         elif option_value is not None:
             warnings.warn(
-                f"Passing workflow data via `{option_path}` is deprecated; pass "
-                f"`{kwarg_name}` to the workflow instead.",
+                f"Passing workflow data via `{option_path}` is deprecated and support will be "
+                f"removed in 2.7.0. Pass `{kwarg_name}` to the workflow instead.",
                 DeprecationWarning,
                 stacklevel=4,
             )
@@ -201,7 +204,7 @@ class BaseWorkflow(ABC):
         if required and resolved_value is None:
             raise ValueError(
                 f"`{kwarg_name}` is required. Passing it through `{option_path}` is "
-                "temporarily supported but deprecated."
+                "deprecated and support will be removed in 2.7.0."
             )
         return resolved_value
 

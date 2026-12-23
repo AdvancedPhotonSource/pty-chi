@@ -1,5 +1,3 @@
-from types import SimpleNamespace
-
 import torch
 
 import ptychi.api as api
@@ -12,7 +10,8 @@ def test_gpu_default_device_falls_back_to_cpu_when_accelerator_unavailable(monke
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
     task = PtychographyTask.__new__(PtychographyTask)
-    task.reconstructor_options = SimpleNamespace(default_device=api.Devices.GPU)
+    task.options = api.LSQMLOptions()
+    task.options.reconstructor_options.default_device = api.Devices.GPU
     monkeypatch.setattr(task, "detect_launcher", lambda: None)
 
     try:

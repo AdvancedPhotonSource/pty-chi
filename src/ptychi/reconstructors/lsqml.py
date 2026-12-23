@@ -10,11 +10,12 @@ import torch
 from torch.utils.data import Dataset
 import torch.distributed as dist
 
+from ptychi.utils import get_constrained_pixel_mask
 from ptychi.reconstructors.base import (
     AnalyticalIterativePtychographyReconstructor,
-    LossTracker,
 )
 import ptychi.forward_models as fm
+from ptychi.metrics import validate_predicted_intensity
 import ptychi.maths as pmath
 import ptychi.api.enums as enums
 from ptychi.timing.timer_utils import timer
@@ -309,20 +310,6 @@ class LSQMLReconstructor(AnalyticalIterativePtychographyReconstructor):
         self.build_cached_variables()
         self.build_noise_model()
 
-    def compute_optimizer_loss(self, input_data, y_true):
-        """Evaluate the masked likelihood of the configured noise model."""
-        y_pred = self.forward_model(*input_data)
-        mask = self.get_constrained_pixel_mask(y_true)
-        return self.noise_model.nll(y_pred[mask], y_true[mask])
-
-    def build_loss_tracker(self):
-        f = (
-            self.noise_model.nll
-            if self.displayed_loss_function is None
-            else self.displayed_loss_function
-        )
-        self.loss_tracker = LossTracker(metric_function=f)
-
     def build_noise_model(self):
         self.noise_model = self.noise_model.to(torch.get_default_device())
 
@@ -331,14 +318,92 @@ class LSQMLReconstructor(AnalyticalIterativePtychographyReconstructor):
             size=(self.parameter_group.probe_positions.shape[0],), fill_value=0.5
         )
 
+    def _get_detector_model_step_size(self, y_pred, y_true, indices, gradient, eps=1e-5):
+        """Approximate the reciprocal-space likelihood search with two fixed-point passes.
+
+        For the linear detector operator A (binning, crop, blur, gain), precompute
+        s = A Re(sum(conj(psi) * g)) and t = A sum(|g|^2). The trial prediction
+        is exactly y(alpha) = y_pred - 2*alpha*s + alpha^2*t, with the detector
+        offset already included in y_pred. All detector arrays use unshifted
+        FFT coordinates, and sums over wavefields include incoherent modes.
+
+        Likelihood stationarity gives alpha_new = sum(M*(s-rho*(s-alpha*t)))
+        / sum(M*t), where M is the constrained-pixel mask and rho is
+        y_true/y(alpha) for Poisson noise or its square root for Gaussian
+        amplitude noise. Two passes approximate this equation; they do not
+        guarantee convergence. Poisson steps retain damping and perturbation.
+        The starting step and Poisson bounds/perturbation scale with gain.
+        """
+        model = self.forward_model
+        psi = model.intermediate_variables["psi_far"]
+        mask = get_constrained_pixel_mask(
+            valid_pixel_mask=self.dataset.valid_pixel_mask,
+            exclude_measured_pixels_below=self.options.exclude_measured_pixels_below,
+            y_true=y_true,
+        )
+        s = model.map_intensity_to_detector(
+            (psi.conj() * gradient).real.sum(1), include_offset=False
+        )
+        t = model.map_intensity_to_detector(gradient.abs().square().sum(1), include_offset=False)
+        denominator = torch.where(mask, t, 0).sum((-2, -1))
+        active = denominator > 0
+        denominator = torch.where(active, denominator, 1)
+        gain = (
+            1 if model.detector_response.is_identity
+            else torch.where(mask.any(0), model.detector_response.gain.abs(), 0).amax().clamp_min(1)
+        )
+        max_step = 1 / gain
+        alpha = self.alpha_psi_far_all_pos[indices].clamp(0, max_step)
+        poisson = isinstance(self.noise_model, fm.PtychographyPoissonNoiseModel)
+        for _ in range(2):
+            alpha_prev = alpha.mean()
+            trial = (y_pred - 2 * alpha_prev * s + alpha_prev**2 * t).clamp_min(eps)
+            ratio = y_true / trial
+            if not poisson:
+                ratio = ratio.sqrt()
+            numerator = torch.where(mask, s - ratio * (s - alpha_prev * t), 0).sum((-2, -1))
+            alpha = numerator / denominator
+            if poisson:
+                alpha = (0.5 * alpha_prev + 0.5 * alpha).clamp(0, max_step)
+            alpha = torch.where(active, alpha, 0)
+        if poisson:
+            alpha = alpha + torch.randn(alpha.shape, device=alpha.device) * (1e-2 / gain)
+            alpha = torch.where(active, alpha, 0)
+        self.alpha_psi_far_all_pos[indices] = alpha
+        return alpha
+
     @timer()
-    def get_psi_far_step_size(self, y_pred, y_true, indices, eps=1e-5):
+    def get_psi_far_step_size(self, y_pred, y_true, indices, eps=1e-5, gradient=None):
+        """Choose the reciprocal wavefield likelihood step (Odstrcil 2018, Eq. 15).
+
+        Response maps or blur use two fixed-point passes on the detector
+        intensity polynomial along the supplied gradient. The original steps are
+        retained for an ideal detector, optionally binned or cropped. They stay
+        exact under binning because the gradient scales every wave pixel of a
+        detector pixel's block by that pixel's factor. Object/probe steps
+        fitting the updated wavefield are solved by calculate_optimal_step_sizes.
+        """
+        model = self.forward_model
+        if (
+            not model.detector_response.is_identity
+            or model.diffraction_pattern_blur_sigma is not None
+        ):
+            if gradient is None:
+                gradient = self.noise_model.backward_to_psi_far(
+                    y_pred, y_true, model.intermediate_variables["psi_far"],
+                    forward_model=model,
+                )
+            return self._get_detector_model_step_size(y_pred, y_true, indices, gradient, eps)
         if isinstance(self.noise_model, fm.PtychographyGaussianNoiseModel):
             alpha = torch.tensor(0.5, device=y_pred.device)  # Eq. 16
         elif isinstance(self.noise_model, fm.PtychographyPoissonNoiseModel):
             # This implementation reproduces PtychoShelves (gradient_descent_xi_solver)
             # and is different from Eq. 17 of Odstrcil (2018).
-            constrained_pixel_mask = self.get_constrained_pixel_mask(y_true)
+            constrained_pixel_mask = get_constrained_pixel_mask(
+                valid_pixel_mask=self.dataset.valid_pixel_mask,
+                exclude_measured_pixels_below=self.options.exclude_measured_pixels_below,
+                y_true=y_true,
+            )
             xi = (1 - y_true / (y_pred + eps)) * constrained_pixel_mask
             for _ in range(2):
                 alpha_prev = self.alpha_psi_far_all_pos[indices].mean()
@@ -379,8 +444,12 @@ class LSQMLReconstructor(AnalyticalIterativePtychographyReconstructor):
         """
         # gradient as in Eq. 12a/b
         psi_far_0 = self.forward_model.intermediate_variables["psi_far"]
-        dl_dpsi_far = self.noise_model.backward_to_psi_far(y_pred, y_true, psi_far_0)
-        self.alpha_psi_far = self.get_psi_far_step_size(y_pred, y_true, indices)
+        dl_dpsi_far = self.noise_model.backward_to_psi_far(
+            y_pred, y_true, psi_far_0, forward_model=self.forward_model
+        )
+        self.alpha_psi_far = self.get_psi_far_step_size(
+            y_pred, y_true, indices, gradient=dl_dpsi_far
+        )
         psi_far = psi_far_0 - self.alpha_psi_far.view(-1, 1, 1, 1) * dl_dpsi_far  # Eq. 14
 
         psi_opt = self.forward_model.free_space_propagator.propagate_backward(psi_far)
@@ -484,6 +553,7 @@ class LSQMLReconstructor(AnalyticalIterativePtychographyReconstructor):
                         self.current_epoch,
                         probe_mode_index=0,
                         apply_updates=False,
+                        global_indices=self.indices[-1] if self.partitions_minibatches else None,
                     )
 
             # Update buffered data for momentum acceleration.
@@ -670,8 +740,12 @@ class LSQMLReconstructor(AnalyticalIterativePtychographyReconstructor):
         probe=None,
         slice_index=0,
     ):
-        """Calculate the optimal step sizes for the object and probem, and update
-        the step size buffers.
+        """Fit object/probe update directions to the updated exit wave.
+
+        This is the wavefield least-squares problem in Eqs. (20)-(22) of
+        Odstrcil (2018), distinct from the reciprocal likelihood step in Eq. (15).
+        Detector effects enter through chi, the corrected target wavefield minus
+        the current wavefield. The fitted steps are stored in the step-size buffers.
 
         Parameters
         ----------
@@ -758,6 +832,8 @@ class LSQMLReconstructor(AnalyticalIterativePtychographyReconstructor):
         """
         Jointly calculate the update step sizes for object and probe according to Eq. 22 of Odstrcil (2018).
         This routine builds a (batch_size, 2, 2) batch matrix, batch-invert them to get the update step sizes.
+        `options.obj_prb_joint_step_size_method` selects between Eq. 22 as printed (`PTYCHOSHELVES`)
+        and the least-squares system for real step sizes, whose entries are all real (`REAL_LSQ`).
         """
         mode_slicer = self.parameter_group.probe._get_probe_mode_slicer(probe_mode_index)
 
@@ -777,27 +853,93 @@ class LSQMLReconstructor(AnalyticalIterativePtychographyReconstructor):
         if delta_p_hat.shape[1] > 1:
             delta_p_hat = delta_p_hat[:, mode_slicer]
 
-        lambda_0 = 1.2e-7 / (probe.shape[-2] * probe.shape[-1])
-        lambda_lsq = 0.1
-
         # Shape of delta_p_o/o_p:     (batch_size, n_probe_modes or 1, h, w)
         delta_p_o = delta_p_hat * obj_patches[:, None, :, :]
         delta_o_patches_p = delta_o_i[:, None, :, :] * probe
 
-        # Shape of aij:               (batch_size,)
-        a11 = torch.sum((pmath.abs2(delta_o_patches_p) + lambda_0), dim=(-1, -2, -3))
-        a11 = a11 + lambda_lsq * torch.mean(a11, dim=0)
-        a12 = torch.sum((delta_o_patches_p * delta_p_o.conj()), dim=(-1, -2, -3))
-        a21 = a12.conj()
-        a22 = torch.sum((pmath.abs2(delta_p_o) + lambda_0), dim=(-1, -2, -3))
-        a22 = a22 + lambda_lsq * torch.mean(a22, dim=0)
+        # Shape of aij, bi:           (batch_size,)
         b1 = torch.sum(torch.real(delta_o_patches_p.conj() * chi), dim=(-1, -2, -3))
         b2 = torch.sum(torch.real(delta_p_o.conj() * chi), dim=(-1, -2, -3))
 
-        a_mat = torch.stack([a11, a12, a21, a22], dim=1).view(-1, 2, 2)
-        b_vec = torch.stack([b1, b2], dim=1).view(-1, 2).type(a_mat.dtype)
-        alpha_vec = torch.linalg.solve(a_mat, b_vec)
-        alpha_vec = alpha_vec.real.clip(0, None)
+        method = self.options.obj_prb_joint_step_size_method
+        if method == enums.ObjProbeJointStepSizeMethods.PTYCHOSHELVES:
+            # Eq. 22 as printed: complex off-diagonal terms with a real RHS.
+            lambda_lsq = 0.1
+            # Relative diagonal damping scales with the squared field amplitude,
+            # so changing field units preserves the solved step sizes.
+            a11 = torch.sum(pmath.abs2(delta_o_patches_p), dim=(-1, -2, -3))
+            a11 = a11 + lambda_lsq * torch.mean(a11, dim=0)
+            a12 = torch.sum((delta_o_patches_p * delta_p_o.conj()), dim=(-1, -2, -3))
+            a21 = a12.conj()
+            a22 = torch.sum(pmath.abs2(delta_p_o), dim=(-1, -2, -3))
+            a22 = a22 + lambda_lsq * torch.mean(a22, dim=0)
+
+            # An identically zero direction has a zero row, column, and RHS.
+            # Set its diagonal to one to obtain a zero step without a singular solve.
+            a11 = torch.where(a11 > 0, a11, 1)
+            a22 = torch.where(a22 > 0, a22, 1)
+            a_mat = torch.stack([a11, a12, a21, a22], dim=1).view(-1, 2, 2)
+            b_vec = torch.stack([b1, b2], dim=1).view(-1, 2).type(a_mat.dtype)
+            alpha_vec = torch.linalg.solve(a_mat, b_vec)
+            alpha_vec = alpha_vec.real.clip(0, None)
+        elif method == enums.ObjProbeJointStepSizeMethods.REAL_LSQ:
+            # Minimize sum_{r,p} |chi - alpha_o * u - alpha_p * v|^2 over real alpha_o, alpha_p
+            # for each scan position, where u = delta_o_patches_p and v = delta_p_o. The normal
+            # equations are A alpha = b with a11 = sum |u|^2, a22 = sum |v|^2,
+            # a12 = a21 = sum Re(u conj(v)), b1 = sum Re(conj(u) chi), b2 = sum Re(conj(v) chi).
+            # Because the step sizes are real, every entry of A is real, and A is a symmetric
+            # positive semidefinite Gram matrix.
+            a11 = torch.sum(pmath.abs2(delta_o_patches_p), dim=(-1, -2, -3))
+            a22 = torch.sum(pmath.abs2(delta_p_o), dim=(-1, -2, -3))
+            a12 = torch.sum(torch.real(delta_o_patches_p * delta_p_o.conj()), dim=(-1, -2, -3))
+            a21 = a12
+
+            # Levenberg-Marquardt-style damping: add lambda_lsq times the minibatch mean of each
+            # diagonal entry to that entry (dim 0 is the scan-position dimension).
+            # - The object and probe update vectors u and v can be strongly correlated, so the
+            #   undamped A can be nearly singular and return large steps of opposite sign. The
+            #   damping keeps A positive definite and bounds the steps. Smaller steps also keep
+            #   the linearized cost accurate, since it drops the second-order term
+            #   alpha_o * alpha_p * delta_o * delta_p of the exit-wave update.
+            # - The mean has the same units as a_ii (squared field amplitude), so the solved
+            #   step sizes do not change when the field units change.
+            # - When u and v are uncorrelated (a12 = 0), each step is scaled down from its
+            #   undamped value by a_ii / (a_ii + lambda_lsq * mean(a_ii)). A position with a
+            #   typical a_ii is scaled by 1 / (1 + lambda_lsq), i.e. 0.98 for lambda_lsq = 0.02.
+            #   Positions with a small a_ii (weak illumination or a small update) are pushed
+            #   toward zero step, and positions with a large a_ii are barely damped.
+            # - Because of the mean, each position's step also depends on the other positions
+            #   in the minibatch.
+            # - lambda_lsq = 0.02 is lighter than the 0.1 of PTYCHOSHELVES. In simulated
+            #   reconstructions the damping mainly slowed convergence: 0.02 converged faster than
+            #   PTYCHOSHELVES while still guarding against nearly collinear directions.
+            lambda_lsq = 0.02
+            a11 = a11 + lambda_lsq * torch.mean(a11, dim=0)
+            a22 = a22 + lambda_lsq * torch.mean(a22, dim=0)
+
+            # After damping, a_ii can only be zero if its direction is zero at every position in
+            # the minibatch, because the minibatch mean is then zero as well. In that case the
+            # corresponding row and column of A and the entry of b are all zero, so A is
+            # singular. Setting that diagonal entry to 1 makes the solve well posed: the step
+            # for that direction comes out exactly zero, and the other step reduces to the
+            # one-dimensional solve b_j / a_jj. A direction that is zero at only some positions
+            # needs no guard: there a_ii = lambda_lsq * mean(a_ii) > 0 and b_i = 0, which also
+            # gives a zero step. Replacing exact zeros, rather than adding a small constant to
+            # every diagonal entry, leaves all other step sizes, and their independence of the
+            # field units, unchanged.
+            a11 = torch.where(a11 > 0, a11, 1)
+            a22 = torch.where(a22 > 0, a22, 1)
+
+            # a_mat is (batch_size, 2, 2) and b_vec is (batch_size, 2), so torch.linalg.solve
+            # treats b_vec as one right-hand-side vector per position. Negative steps, which
+            # reverse a descent direction, are clipped to zero as in PTYCHOSHELVES. In simulated
+            # reconstructions this converged slightly faster than keeping them.
+            a_mat = torch.stack([a11, a12, a21, a22], dim=1).view(-1, 2, 2)
+            b_vec = torch.stack([b1, b2], dim=1).view(-1, 2)
+            alpha_vec = torch.linalg.solve(a_mat, b_vec)
+            alpha_vec = alpha_vec.clip(0, None)
+        else:
+            raise ValueError(f"Unknown object/probe joint step size method: {method}")
 
         alpha_o_i = alpha_vec[:, 0]
         alpha_p_i = alpha_vec[:, 1]
@@ -833,7 +975,8 @@ class LSQMLReconstructor(AnalyticalIterativePtychographyReconstructor):
         numerator = 0.5 * torch.sum(torch.real(delta_o_patches_p.conj() * chi), dim=(-1, -2, -3))
         denominator = torch.sum(pmath.abs2(delta_o_patches_p), dim=(-1, -2, -3))
 
-        alpha_o_i = numerator / denominator
+        # A zero-energy direction contributes no update.
+        alpha_o_i = numerator / torch.where(denominator > 0, denominator, 1)
         alpha_o_i = alpha_o_i * self.parameter_group.object.options.optimal_step_size_scaler
         alpha_o_i = alpha_o_i / self.parameter_group.object.n_slices
         if self.parameter_group.object.options.multimodal_update:
@@ -865,7 +1008,7 @@ class LSQMLReconstructor(AnalyticalIterativePtychographyReconstructor):
         numerator = 0.5 * torch.sum(torch.real(delta_p_o.conj() * chi), dim=(-1, -2, -3))
         denominator = torch.sum(pmath.abs2(delta_p_o), dim=(-1, -2, -3))
 
-        alpha_p_i = numerator / denominator
+        alpha_p_i = numerator / torch.where(denominator > 0, denominator, 1)
         alpha_p_i = alpha_p_i * self.parameter_group.probe.options.optimal_step_size_scaler
 
         alpha_p_i = alpha_p_i.clamp(0, None)
@@ -1207,35 +1350,38 @@ class LSQMLReconstructor(AnalyticalIterativePtychographyReconstructor):
         # Add slice dimension.
         return delta_o_patches[:, None, :, :]
 
+    def _assemble_minibatch_object_direction(self, delta_o_patches, positions):
+        """Sum one slice's patch directions on a fresh 2D probe-grid buffer."""
+        return self.forward_model.place_object_patches_on_probe_grid(
+            positions, delta_o_patches[:, 0], integer_mode=True
+        )
+
     @timer()
     def _combine_object_patch_update_directions(
         self, delta_o_patches, positions, onto_accumulated=False, slice_index=0
     ):
         """
-        Combine the update directions of object patches into a buffer with the
-        same size as the whole object.
+        Combine the update directions of object patches on the probe grid.
+        Sum the current minibatch across ranks before adding the prior direction.
 
         Parameters
         ----------
         delta_o_patches : Tensor
             A (batch_size, 1, h, w) tensor giving the update direction for object patches.
+        positions : Tensor
+            Patch centers in (y, x) order, in object pixels relative to the object origin.
         onto_accumulated : bool
-            If True, add the update direction to the accumulated update direction stored in
-            `object.grad`. Otherwise, just return the update direction accumulated on an empty
-            buffer.
+            If True, add the prior direction for this slice, stored on the probe grid
+            when resampling or as the negative object gradient on matching grids.
+        slice_index : int
+            Object slice whose prior direction is used when accumulating.
 
         Returns
         -------
         Tensor
-            A (1, h, w) tensor giving the combined update direction for the whole object.
+            A (1, H, W) tensor with the spatial shape of the object on the probe grid.
         """
-        delta_o_patches = delta_o_patches[:, 0]
-
-        # Stitch all delta O patches on the object buffer
-        # Shape of delta_o_hat:  (h_whole, w_whole)
-        delta_o_hat = self.forward_model.place_object_patches_on_probe_grid(
-            positions, delta_o_patches, integer_mode=True
-        )
+        delta_o_hat = self._assemble_minibatch_object_direction(delta_o_patches, positions)
         delta_o_hat = delta_o_hat[None, ...]
         if onto_accumulated:
             if self.forward_model.resampling_enabled:
@@ -1534,6 +1680,7 @@ class LSQMLReconstructor(AnalyticalIterativePtychographyReconstructor):
             unique_probes,
             self.parameter_group.object.step_size,
             object_gradients=lambda: self.forward_model.get_object_position_gradients(indices),
+            distributed=self.partitions_minibatches,
         )
         if getattr(self.forward_model, "resampling_enabled", False):
             delta_pos = self.forward_model.probe_displacements_to_object_pixels(delta_pos)
@@ -1579,16 +1726,38 @@ class LSQMLReconstructor(AnalyticalIterativePtychographyReconstructor):
 
     @timer()
     def update_accumulated_intensities(self, y_true, y_pred):
+        """Accumulate scalable signal, subtracting fixed background on valid pixels."""
+        model = self.forward_model
+        mask = get_constrained_pixel_mask(
+            valid_pixel_mask=self.dataset.valid_pixel_mask,
+            exclude_measured_pixels_below=self.options.exclude_measured_pixels_below,
+            y_true=y_true,
+        )
+        offset = 0 if model.detector_response.is_identity else model.detector_response.offset
+        y_true = torch.where(mask, y_true - offset, 0)
+        y_pred = torch.where(mask, y_pred - offset, 0)
         self.reconstructor_buffers.accumulated_true_intensity = self.reconstructor_buffers.accumulated_true_intensity + torch.sum(y_true)
         self.reconstructor_buffers.accumulated_pred_intensity = self.reconstructor_buffers.accumulated_pred_intensity + torch.sum(y_pred)
 
     @timer()
     def _apply_probe_intensity_scaling_correction(self):
-        corr = math.sqrt(self.reconstructor_buffers.accumulated_true_intensity / self.reconstructor_buffers.accumulated_pred_intensity)
+        signal = self.reconstructor_buffers.accumulated_pred_intensity
+        if signal <= 0:
+            return
+        target = max(self.reconstructor_buffers.accumulated_true_intensity, 0)
+        corr = math.sqrt(target / signal)
         self.parameter_group.probe.set_data(self.parameter_group.probe.data * corr)
 
     @timer()
     def update_fourier_error(self, y_pred, y_true):
+        mask = get_constrained_pixel_mask(
+            valid_pixel_mask=self.dataset.valid_pixel_mask,
+            exclude_measured_pixels_below=self.options.exclude_measured_pixels_below,
+            y_true=y_true,
+        )
+        validate_predicted_intensity(y_pred[mask])
+        y_pred = torch.where(mask, y_pred, 0)
+        y_true = torch.where(mask, y_true, 0)
         self.accumulated_fourier_error += torch.mean(
             (torch.sqrt(y_pred) - torch.sqrt(y_true)) ** 2, dim=(-2, -1)
         ).sum()
@@ -1600,20 +1769,23 @@ class LSQMLReconstructor(AnalyticalIterativePtychographyReconstructor):
     def run_pre_run_hooks(self) -> None:
         self.prepare_data()
 
-    def run_pre_epoch_hooks(self) -> None:
-        super().run_pre_epoch_hooks()
+    def run_builtin_pre_epoch_hooks(self) -> None:
+        super().run_builtin_pre_epoch_hooks()
         self.accumulated_fourier_error = 0.0
         self.indices = []
 
     @timer()
-    def run_post_epoch_hooks(self) -> None:
+    def run_builtin_post_epoch_hooks(self) -> None:
+        self._apply_epoch_parameter_updates()
+        super().run_builtin_post_epoch_hooks()
+
+    def _apply_epoch_parameter_updates(self) -> None:
+        """Finish the LSQML updates before applying shared epoch constraints."""
         if self.current_epoch > 0 or (not self.options.rescale_probe_intensity_in_first_epoch):
             if (
                 self.parameter_group.object.optimization_enabled(self.current_epoch)
                 and self.options.batching_mode == enums.BatchingModes.COMPACT
             ):
-                # Take the 10-th percentile of the object step sizes across all minibatches for
-                # each slice to use as the step size for updating the object.
                 alpha_object_all_slices = self._calculate_final_object_update_step_size()
                 delta_o_hat_full = self._precondition_accumulated_object_update_direction()
                 if self.parameter_group.object.uses_optimizer_closure:
@@ -1637,7 +1809,6 @@ class LSQMLReconstructor(AnalyticalIterativePtychographyReconstructor):
         else:
             # In epoch 0, only correct probe intensity.
             self._apply_probe_intensity_scaling_correction()
-        return super().run_post_epoch_hooks()
 
     @timer()
     def run_minibatch(self, input_data, y_true, *args, **kwargs) -> None:
@@ -1652,20 +1823,15 @@ class LSQMLReconstructor(AnalyticalIterativePtychographyReconstructor):
             self.compute_reconstruction_parameter_updates(y_pred, y_true, indices)
             self.apply_reconstruction_parameter_updates(indices)
 
-        self.loss_tracker.update_batch_loss_with_metric_function(y_pred, y_true)
+        self.update_batch_loss(y_pred, y_true)
 
 
 class MultiprocessLSQMLReconstructor(LSQMLReconstructor, MultiprocessMixin):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.chunk_sizes_all_ranks = None
+    partitions_minibatches = True
 
     def run_minibatch(self, input_data, y_true, *args, **kwargs) -> None:
-        indices = input_data[0]
-        full_indices = indices.clone()
-        indices, self.chunk_sizes_all_ranks = self.get_chunk_of_current_rank(
-            full_indices, return_chunk_sizes=True
-        )
+        full_indices = input_data[0]
+        indices = self.get_chunk_of_current_rank(full_indices)
         if len(indices) == 0:
             raise ValueError(
                 "A rank didn't get any data in this minibatch. This happens when "
@@ -1673,7 +1839,7 @@ class MultiprocessLSQMLReconstructor(LSQMLReconstructor, MultiprocessMixin):
                 "than the number of ranks. Adjust your batch size or number of ranks "
                 "to avoid this error."
             )
-        self.indices.append(indices)
+        self.indices.append(full_indices)
         input_data[0] = indices
         
         y_true = self.get_chunk_of_current_rank(y_true)
@@ -1691,84 +1857,54 @@ class MultiprocessLSQMLReconstructor(LSQMLReconstructor, MultiprocessMixin):
                 self.reconstructor_buffers.synchronize(["accumulated_true_intensity", "accumulated_pred_intensity"])
         else:
             self.compute_reconstruction_parameter_updates(y_pred, y_true, indices)
-            self.reconstructor_buffers.synchronize(
-                ["alpha_object_all_pos_all_slices", "alpha_probe_all_pos"], indices=full_indices
-            )
-            # Sync gradients.
-            self.parameter_group.synchronize_optimizable_parameter_gradients(
-                op=dist.ReduceOp.AVG,
-                names_to_exclude=["object"]
-            )
-            if self.options.batching_mode != enums.BatchingModes.COMPACT:
-                # Object gradient should always be summed because it is not batch-averaged.
-                self.parameter_group.synchronize_optimizable_parameter_gradients(
-                    op=dist.ReduceOp.SUM,
-                    names_to_include=["object"]
-                )
-            
-            self.apply_reconstruction_parameter_updates(indices)
+            self._synchronize_minibatch_step_sizes(full_indices, indices)
+            self._synchronize_minibatch_gradients()
+            self.apply_reconstruction_parameter_updates(full_indices)
 
-        self.loss_tracker.update_batch_loss_with_metric_function(y_pred, y_true)
-        self.loss_tracker.synchronize_accumulated_losses()
+        self.update_batch_loss(y_pred, y_true)
 
-    def _combine_object_patch_update_directions(
-        self, delta_o_patches, positions, onto_accumulated=False, slice_index=0
-    ):
+    def _synchronize_minibatch_gradients(self) -> None:
+        """Reduce the update vectors so that every rank holds those of the whole minibatch.
+
+        - Probe positions and OPR mode weights have one row per scan position, and each rank
+          fills only the rows of its own positions. Summing assembles the minibatch; averaging
+          would divide every row by the number of ranks.
+        - The object is not reduced here. Its update direction was summed across ranks in
+          `_combine_object_patch_update_directions` before preconditioning, and the step sizes
+          were solved for that direction, so a second sum would scale the step by the number
+          of ranks.
+        - The other parameters are averaged. The probe's main-mode direction is already the
+          minibatch mean on every rank, and each OPR eigenmode uses the shared minibatch
+          direction. Averaging preserves these updates.
         """
-        Combine the update directions of object patches into a buffer with the
-        same size as the whole object.
-        
-        This method overrides the parent method to synchronize buffer across ranks.
-
-        Parameters
-        ----------
-        delta_o_patches : Tensor
-            A (batch_size, 1, h, w) tensor giving the update direction for object patches.
-        onto_accumulated : bool
-            If True, add the update direction to the accumulated update direction stored in
-            `object.grad`. Otherwise, just return the update direction accumulated on an empty
-            buffer.
-
-        Returns
-        -------
-        Tensor
-            A (1, h, w) tensor giving the combined update direction for the whole object.
-        """
-        delta_o_patches = delta_o_patches[:, 0]
-
-        # Stitch all delta O patches on the object buffer
-        # Shape of delta_o_hat:  (h_whole, w_whole)
-        delta_o_hat = self.forward_model.place_object_patches_on_probe_grid(
-            positions, delta_o_patches, integer_mode=True
+        group = self.parameter_group
+        per_position = [
+            p.name for p in (group.probe_positions, group.opr_mode_weights) if p is not None
+        ]
+        group.synchronize_optimizable_parameter_gradients(
+            op=dist.ReduceOp.SUM, names_to_include=per_position
         )
-        
-        # Compact mode keeps a rank-local probe-grid accumulator. Its smaller
-        # native-grid adjoint is synchronized once at epoch end.
-        if self.options.batching_mode != enums.BatchingModes.COMPACT:
-            delta_o_hat = self.sync_buffer(
-                delta_o_hat,
-                op=dist.ReduceOp.SUM,
-            )
-        
-        delta_o_hat = delta_o_hat[None, ...]
-        if onto_accumulated:
-            if self.forward_model.resampling_enabled:
-                delta_o_hat = delta_o_hat + self._object_gradient_probe_grid[
-                    slice_index : slice_index + 1
-                ]
-            else:
-                delta_o_hat = delta_o_hat + (
-                    -self.parameter_group.object.get_grad()[slice_index : slice_index + 1]
-                )
-        return delta_o_hat
+        group.synchronize_optimizable_parameter_gradients(
+            op=dist.ReduceOp.AVG, names_to_exclude=[group.object.name, *per_position]
+        )
 
-    def _precondition_accumulated_object_update_direction(self):
-        delta_o_hat = super()._precondition_accumulated_object_update_direction()
-        if self.forward_model.resampling_enabled:
-            delta_o_hat = self.sync_buffer(delta_o_hat, op=dist.ReduceOp.SUM)
-        return delta_o_hat
-    
-    
+    def _synchronize_minibatch_step_sizes(self, full_indices, indices) -> None:
+        """Assemble per-position step sizes in the shared minibatch order."""
+        object_steps = self.reconstructor_buffers.alpha_object_all_pos_all_slices
+        probe_steps = self.reconstructor_buffers.alpha_probe_all_pos
+        step_sizes = object_steps.new_zeros((len(full_indices), object_steps.shape[1] + 1))
+        # Each rank supplies only its own rows, so the sum retains one value per position.
+        local_steps = self.get_chunk_of_current_rank(step_sizes)
+        local_steps[:, :-1] = object_steps[indices]
+        local_steps[:, -1] = probe_steps[indices]
+        dist.all_reduce(step_sizes)
+        object_steps[full_indices] = step_sizes[:, :-1]
+        probe_steps[full_indices] = step_sizes[:, -1]
+
+    def _assemble_minibatch_object_direction(self, delta_o_patches, positions):
+        local_direction = super()._assemble_minibatch_object_direction(delta_o_patches, positions)
+        return self.sync_buffer(local_direction, op=dist.ReduceOp.SUM)
+
     def _precondition_probe_update_direction(self, delta_p):
         """
         Eq. 25a of Odstrcil, 2018.
@@ -1799,42 +1935,17 @@ class MultiprocessLSQMLReconstructor(LSQMLReconstructor, MultiprocessMixin):
         delta_p_hat = delta_p_hat / bsize_all_ranks
         return delta_p_hat
 
-    def apply_reconstruction_parameter_updates(self, indices: torch.Tensor):
-        """Perform updates for reconstruction parameters using the
-        update vectors stored in the `grad` attribute of the corresponding
-        `ReconstructionParameter` objects.
+    def _apply_epoch_parameter_updates(self) -> None:
+        # The compact object accumulator is already the same on every rank.
+        super()._apply_epoch_parameter_updates()
+        self.parameter_group.synchronize_optimizable_parameter_data(source_rank=0)
 
-        This method overrides the parent method to synchronize buffer across ranks.
+    def update_detector_response(self) -> None:
+        if self.parameter_group.detector_response.optimization_enabled(self.current_epoch):
+            # Each rank fits a subset of measurements against the same constrained reconstruction.
+            self.parameter_group.synchronize_optimizable_parameter_data(source_rank=0)
+            super().update_detector_response()
 
-        Parameters
-        ----------
-        indices : torch.Tensor
-            The indices of the diffraction patterns processed in the current batch.
-        """
-        tensor_list = [
-            torch.zeros(
-                self.chunk_sizes_all_ranks[r],
-                dtype=indices.dtype,
-                device=torch.get_default_device(),
-            )
-            for r in range(self.n_ranks)
-        ]
-        dist.all_gather(tensor_list, indices.to(torch.get_default_device()))
-        indices_all_ranks = torch.cat(tensor_list)
-        super().apply_reconstruction_parameter_updates(indices_all_ranks)
-
-    def run_post_epoch_hooks(self) -> None:
-        if self.current_epoch == 0 and self.options.rescale_probe_intensity_in_first_epoch:
-            super().run_post_epoch_hooks()
-            return
-        
-        # Sync accumulated object gradients if batching mode is compact.
-        if self.options.batching_mode == enums.BatchingModes.COMPACT:
-            self.parameter_group.synchronize_optimizable_parameter_gradients(
-                op=dist.ReduceOp.SUM,
-                names_to_include=["object"]
-            )
-        super().run_post_epoch_hooks()
-        self.parameter_group.synchronize_optimizable_parameter_data(
-            source_rank=0, 
-        )
+    def run_builtin_post_epoch_hooks(self) -> None:
+        super().run_builtin_post_epoch_hooks()
+        self.parameter_group.synchronize_optimizable_parameter_data(source_rank=0)

@@ -1,7 +1,7 @@
 # Copyright © 2025 UChicago Argonne, LLC All right reserved
 # Full license accessible at https://github.com//AdvancedPhotonSource/pty-chi/blob/main/LICENSE
 
-from typing import Optional, Tuple, Sequence, TYPE_CHECKING, Any
+from typing import Optional, Tuple, Sequence, TYPE_CHECKING, Any, Callable
 import logging
 
 import pandas as pd
@@ -13,17 +13,18 @@ import tqdm
 
 from ptychi.timing.timer_utils import timer
 import ptychi.movies as movies
-from ptychi.utils import to_numpy
+from ptychi.utils import to_numpy, get_constrained_pixel_mask
 import ptychi.maps as maps
 import ptychi.forward_models as fm
 import ptychi.api.enums as enums
 import ptychi.io_handles as io
 import ptychi.image_proc as ip
-from ptychi.metrics import MSELossOfSqrt
 from ptychi.parallel import MultiprocessMixin
 if TYPE_CHECKING:
     import ptychi.data_structures.parameter_group as pg
     import ptychi.api as api
+
+_EpochHook = Callable[[int, "pg.ParameterGroup"], None]
 
 logger = logging.getLogger(__name__)
 
@@ -121,16 +122,26 @@ class LossTracker(MultiprocessMixin):
             self.update_batch_loss_with_metric_function(y_pred, y_true)
 
     def update_batch_loss_with_metric_function(
-        self, y_pred: torch.Tensor, y_true: torch.Tensor
+        self, y_pred: torch.Tensor, y_true: torch.Tensor, *, distributed: bool = False
     ) -> None:
-        if self.metric_function is None:
+        """Record one minibatch mean, weighting rank-local means by their pixel counts."""
+        count = y_true.numel()
+        if count == 0:
+            batch_loss = y_pred.new_zeros(())
+        elif self.metric_function is None:
             raise ValueError("update_batch_loss_with_metric_function requires a metric function.")
-        batch_loss = self.metric_function(y_pred, y_true)
-        batch_loss = to_numpy(batch_loss)
-        self.epoch_loss = self.epoch_loss + batch_loss
-        self.accumulated_num_batches = self.accumulated_num_batches + 1
+        else:
+            batch_loss = self.metric_function(y_pred, y_true)
+        if distributed:
+            # Reduce only the current minibatch. Every complete minibatch gets one
+            # entry in the epoch average, including an entirely masked batch (zero).
+            totals = batch_loss.new_tensor([0, count], dtype=torch.float64)
+            totals[0] = batch_loss.detach().to(totals.dtype) * count
+            totals = self.sync_buffer(totals, op=dist.ReduceOp.SUM)
+            batch_loss = totals[0] / totals[1].clamp_min(1)
+        self.update_batch_loss_with_value(batch_loss)
 
-    def update_batch_loss_with_value(self, loss: float) -> None:
+    def update_batch_loss_with_value(self, loss: float | Tensor) -> None:
         loss = to_numpy(loss)
         self.epoch_loss = self.epoch_loss + loss
         self.accumulated_num_batches = self.accumulated_num_batches + 1
@@ -150,12 +161,8 @@ class LossTracker(MultiprocessMixin):
 
     def to_csv(self, path: str) -> None:
         self.table.to_csv(path, index=False)
-        
-    def synchronize_accumulated_losses(self) -> None:
-        self.sync_buffer(self.accumulated_num_batches, op=dist.ReduceOp.SUM)
-        self.sync_buffer(self.accumulated_num_reg_batches, op=dist.ReduceOp.SUM)
-        
-        
+
+
 class ReconstructorBufferManager(MultiprocessMixin):
     ops = {}
     
@@ -295,6 +302,8 @@ class IterativeReconstructor(Reconstructor):
             )()
         self.current_epoch = 0
         self.current_minibatch = 0
+        self._custom_pre_epoch_hooks: list[_EpochHook] = []
+        self._custom_post_epoch_hooks: list[_EpochHook] = []
 
     def build(self) -> None:
         super().build()
@@ -303,18 +312,28 @@ class IterativeReconstructor(Reconstructor):
         self.build_counter()
 
     def build_dataloader(self, batch_sampler=None):
+        device = torch.get_default_device()
+        generator = torch.Generator(device=device)
         data_loader_kwargs = {
             "dataset": self.dataset,
-            "generator": torch.Generator(device=torch.get_default_device()),
+            "generator": generator,
         }
         if batch_sampler is not None:
             data_loader_kwargs["batch_sampler"] = batch_sampler
         else:
+            seed = self.options.random_seed
+            if seed is None:
+                batch_seed = torch.empty((), dtype=torch.int64, device=device).random_()
+                if dist.is_initialized():
+                    # Each rank takes its own chunk of the same shuffled batch.
+                    dist.broadcast(batch_seed, src=0)
+                seed = batch_seed.item()
+            generator.manual_seed(seed)
             data_loader_kwargs["batch_size"] = self.batch_size
             data_loader_kwargs["shuffle"] = True
 
         self.dataloader = DataLoader(**data_loader_kwargs)
-        self.dataset.move_attributes_to_device(torch.get_default_device())
+        self.dataset.move_attributes_to_device(device)
 
     def build_loss_tracker(self):
         self.loss_tracker = LossTracker(metric_function=self.displayed_loss_function)
@@ -378,6 +397,8 @@ class IterativeReconstructor(Reconstructor):
         Trial evaluations preserve forward-model intermediates used by analytical
         updates. Loss-only closures preserve the algorithm's supplied gradients;
         loss-and-gradient closures replace them with exact objective derivatives.
+        Epoch-level updates can supply a new closure immediately before stepping.
+        Distributed support is checked when the batch objective is evaluated.
         """
         self.check_optimizer_closure_support()
         for parameter in self.parameter_group.get_all_reconstruct_parameters():
@@ -385,13 +406,12 @@ class IterativeReconstructor(Reconstructor):
                     or not parameter.uses_optimizer_closure
                     or parameter.optimizer_closure is not None):
                 continue
-            if dist.is_initialized():
-                raise NotImplementedError(
-                    "Automatic optimizer closures currently require a single process. "
-                    "Supply a custom optimizer_closure to define distributed loss and gradients."
-                )
-
             def objective():
+                if dist.is_initialized():
+                    raise NotImplementedError(
+                        "Automatic optimizer closures currently require a single process. "
+                        "Supply a custom optimizer_closure to define distributed loss and gradients."
+                    )
                 model = self.forward_model
                 intermediates = getattr(model, "intermediate_variables", None)
                 try:
@@ -407,6 +427,33 @@ class IterativeReconstructor(Reconstructor):
         for parameter in self.parameter_group.get_all_reconstruct_parameters():
             parameter._automatic_optimizer_closure = None
 
+    def register_pre_epoch_hook(self, hook: _EpochHook) -> None:
+        """Register ``hook(epoch, parameter_group)`` before built-in epoch preparation.
+
+        The callback receives the zero-based epoch and live parameter group.
+        Callbacks run in registration order with gradient tracking disabled and
+        persist across runs of this reconstructor.
+        """
+        if not callable(hook):
+            raise TypeError("An epoch hook must be callable.")
+        self._custom_pre_epoch_hooks.append(hook)
+
+    def register_post_epoch_hook(self, hook: _EpochHook) -> None:
+        """Register ``hook(epoch, parameter_group)`` after built-in epoch updates.
+
+        The callback runs before step-size schedulers and epoch reporting, with
+        the same arguments and registration semantics as a pre-epoch hook.
+        """
+        if not callable(hook):
+            raise TypeError("An epoch hook must be callable.")
+        self._custom_post_epoch_hooks.append(hook)
+
+    def _run_registered_epoch_hooks(self, hooks: list[_EpochHook]) -> None:
+        if hooks:
+            with torch.no_grad():
+                for hook in tuple(hooks):
+                    hook(self.current_epoch, self.parameter_group)
+
     def run_pre_run_hooks(self) -> None:
         pass
 
@@ -414,12 +461,27 @@ class IterativeReconstructor(Reconstructor):
         pass
 
     def run_pre_epoch_hooks(self) -> None:
+        """Run registered pre-epoch hooks before the reconstructor's preparation."""
+        self._run_registered_epoch_hooks(self._custom_pre_epoch_hooks)
+        self.run_builtin_pre_epoch_hooks()
+
+    def run_builtin_pre_epoch_hooks(self) -> None:
+        """Prepare for the epoch in the reconstructor subclass."""
         pass
 
     def run_post_update_hooks(self) -> None:
         pass
 
     def run_post_epoch_hooks(self) -> None:
+        """Finish the epoch and clear optimizer closures before registered hooks."""
+        try:
+            self.run_builtin_post_epoch_hooks()
+        finally:
+            self.clear_optimizer_closures()
+        self._run_registered_epoch_hooks(self._custom_post_epoch_hooks)
+
+    def run_builtin_post_epoch_hooks(self) -> None:
+        """Apply the reconstructor subclass's end-of-epoch operations."""
         pass
 
     def step_all_step_size_schedulers(self) -> None:
@@ -444,10 +506,7 @@ class IterativeReconstructor(Reconstructor):
                     self.clear_optimizer_closures()
                 self.run_post_update_hooks()
                 self.current_minibatch += 1
-            try:
-                self.run_post_epoch_hooks()
-            finally:
-                self.clear_optimizer_closures()
+            self.run_post_epoch_hooks()
             self.step_all_step_size_schedulers()
             self.loss_tracker.conclude_epoch(epoch=self.current_epoch)
             self.loss_tracker.print_latest()
@@ -461,6 +520,10 @@ class IterativeReconstructor(Reconstructor):
 
 class IterativePtychographyReconstructor(IterativeReconstructor, PtychographyReconstructor):
     parameter_group: "pg.PtychographyParameterGroup"
+    # Subclasses set this to True when each rank processes a disjoint subset of
+    # a minibatch's scan positions. Batch-wide statistics must then combine
+    # contributions from all ranks.
+    partitions_minibatches = False
 
     def __init__(
         self,
@@ -483,12 +546,16 @@ class IterativePtychographyReconstructor(IterativeReconstructor, PtychographyRec
             )
         return super().build_dataloader(batch_sampler=batch_sampler)
 
-    def get_constrained_pixel_mask(self, y_true: Tensor) -> Tensor:
-        """Get the detector pixels that should constrain the update for a batch."""
-        return fm.NoiseModel.get_constrained_pixel_mask(
+    def update_batch_loss(self, y_pred: Tensor, y_true: Tensor) -> None:
+        """Record losses using the constrained detector pixels."""
+        mask = get_constrained_pixel_mask(
             valid_pixel_mask=self.dataset.valid_pixel_mask,
             exclude_measured_pixels_below=self.options.exclude_measured_pixels_below,
             y_true=y_true,
+        )
+        y_pred, y_true = y_pred[mask], y_true[mask]
+        self.loss_tracker.update_batch_loss_with_metric_function(
+            y_pred, y_true, distributed=self.partitions_minibatches
         )
 
     def update_preconditioners(self):
@@ -515,13 +582,11 @@ class IterativePtychographyReconstructor(IterativeReconstructor, PtychographyRec
             self.parameter_group.object.update_preconditioner(
                 probe=self.parameter_group.probe,
                 probe_positions=self.parameter_group.probe_positions,
-                patterns=self.dataset.patterns,
                 use_all_modes=self.parameter_group.object.options.build_preconditioner_with_all_modes,
                 sampling=sampling,
-                propagator=forward_model.free_space_propagator,
             )
 
-    def run_pre_epoch_hooks(self) -> None:
+    def run_builtin_pre_epoch_hooks(self) -> None:
         with torch.no_grad():
             self.update_preconditioners()
             
@@ -529,7 +594,7 @@ class IterativePtychographyReconstructor(IterativeReconstructor, PtychographyRec
     def orthogonalize_incoherent_probe_modes(self) -> None:
         self.parameter_group.probe.constrain_incoherent_modes_orthogonality()
 
-    def run_post_epoch_hooks(self) -> None:
+    def run_builtin_post_epoch_hooks(self) -> None:
         with torch.no_grad():
             probe = self.parameter_group.probe
             object_ = self.parameter_group.object
@@ -589,7 +654,11 @@ class IterativePtychographyReconstructor(IterativeReconstructor, PtychographyRec
             # Apply probe support constraint.
             if probe.options.support_constraint.is_enabled_on_this_epoch(self.current_epoch):
                 probe.constrain_support()
-                
+
+            # Apply probe smoothing constraint.
+            if probe.options.smoothing_constraint.is_enabled_on_this_epoch(self.current_epoch):
+                probe.smooth_probe()
+
             # Apply probe center constraint.
             if probe.options.center_constraint.is_enabled_on_this_epoch(self.current_epoch):
                 probe.center_probe()
@@ -603,6 +672,10 @@ class IterativePtychographyReconstructor(IterativeReconstructor, PtychographyRec
             if opr_mode_weights.options.smoothing.is_enabled_on_this_epoch(self.current_epoch):
                 opr_mode_weights.smooth_weights()
             opr_mode_weights.remove_outliers()
+
+            # Fix the scale ambiguity between intensity variation weights and the main probe mode.
+            if opr_mode_weights.options.normalize_intensity_variation:
+                opr_mode_weights.normalize_intensity_variation(probe)
             
             # Position affine transformation constraint.
             if (
@@ -729,6 +802,10 @@ class AnalyticalIterativePtychographyReconstructor(
         )
         self.forward_model = None
         self.build_forward_model()
+        self.noise_model = fm.MagnitudeMeanSquaredNoiseModel(
+            valid_pixel_mask=self.dataset.valid_pixel_mask,
+            exclude_measured_pixels_below=self.options.exclude_measured_pixels_below,
+        )
 
     def build_forward_model(self):
         self.forward_model = fm.PlanarPtychographyForwardModel(
@@ -742,13 +819,29 @@ class AnalyticalIterativePtychographyReconstructor(
             low_memory_mode=self.options.forward_model_options.low_memory_mode,
             shift_operator=self.options.forward_model_options.shift_operator,
             diffraction_pattern_blur_sigma=self.options.forward_model_options.diffraction_pattern_blur_sigma,
+            simulated_intensity_binning_factor=(
+                self.options.forward_model_options.simulated_intensity_binning_factor
+            ),
+            near_field_propagator=self.options.forward_model_options.near_field_propagator,
         )
 
+    def build_loss_tracker(self):
+        f = (
+            self.noise_model.nll
+            if self.displayed_loss_function is None
+            else self.displayed_loss_function
+        )
+        self.loss_tracker = LossTracker(metric_function=f)
+
     def compute_optimizer_loss(self, input_data, y_true):
-        """Use the masked mean squared amplitude residual for projection algorithms."""
+        """Evaluate the masked likelihood of the configured noise model."""
         y_pred = self.forward_model(*input_data)
-        mask = self.get_constrained_pixel_mask(y_true)
-        return MSELossOfSqrt()(y_pred[mask], y_true[mask])
+        mask = get_constrained_pixel_mask(
+            valid_pixel_mask=self.dataset.valid_pixel_mask,
+            exclude_measured_pixels_below=self.options.exclude_measured_pixels_below,
+            y_true=y_true,
+        )
+        return self.noise_model.nll(y_pred[mask], y_true[mask])
 
     def stabilize_object_projection_denominator(self, denominator: Tensor) -> Tensor:
         """Floor full-object projection weights at 5% of their maximum.
@@ -763,9 +856,34 @@ class AnalyticalIterativePtychographyReconstructor(
         floor = (0.05 * denominator.max()).clamp_min(torch.finfo(denominator.dtype).tiny)
         return denominator.clamp_min(floor)
 
-    def run_post_epoch_hooks(self) -> None:
+    @torch.no_grad()
+    def update_detector_response(self) -> None:
+        """Supply an epoch-wise response fit with the object and probe held fixed.
+
+        Each position contributes once across all ranks. The response owns
+        accumulation, synchronization, fitting, and constraints.
+        """
+        response = self.parameter_group.detector_response
+        if not response.optimization_enabled(self.current_epoch):
+            return
+        response.reset_least_squares_statistics()
+        rank, world_size = (dist.get_rank(), dist.get_world_size()) if dist.is_initialized() else (0, 1)
+        indices = torch.arange(rank, len(self.dataset), world_size, device=self.dataset.patterns.device)
+        for batch_indices in indices.split(self.batch_size):
+            if batch_indices.numel() == 0:
+                continue
+            y_true = self.dataset.patterns[batch_indices].to(response.tensor.device)
+            self.forward_model(batch_indices)
+            mask = get_constrained_pixel_mask(
+                self.dataset.valid_pixel_mask, self.options.exclude_measured_pixels_below, y_true
+            )
+            intensity = self.forward_model.intermediate_variables.detector_intensity
+            response.accumulate_least_squares_statistics(intensity, y_true, mask)
+        response.apply_least_squares_update(self.parameter_group.probe)
+
+    def run_builtin_post_epoch_hooks(self) -> None:
         with torch.no_grad():
-            super().run_post_epoch_hooks()
+            super().run_builtin_post_epoch_hooks()
 
             object_ = self.parameter_group.object
 
@@ -781,6 +899,8 @@ class AnalyticalIterativePtychographyReconstructor(
             if object_.options.total_variation.is_enabled_on_this_epoch(self.current_epoch):
                 object_.constrain_total_variation()
 
+            self.update_detector_response()
+
     def run_pre_run_hooks(self) -> None:
         self.prepare_data()
 
@@ -788,41 +908,6 @@ class AnalyticalIterativePtychographyReconstructor(
         self.parameter_group.probe.normalize_eigenmodes()
         logger.info("Probe eigenmodes normalized.")
 
-    def replace_propagated_exit_wave_magnitude(
-        self,
-        psi: Tensor,
-        actual_pattern_intensity: Tensor,
-        constrained_pixel_mask: Optional[Tensor] = None,
-    ) -> Tensor:
-        """
-        Replace the propogated exit wave amplitude.
-
-        Parameters
-        ----------
-        psi : Tensor
-            Predicted exit wave propagated to the detector plane.
-        actual_pattern_intensity : Tensor
-            The measured diffraction pattern at the detector.
-        constrained_pixel_mask : Tensor, optional
-            If given, only pixels where this mask is True are constrained. Other pixels
-            are left unchanged from `psi`.
-
-        Returns
-        -------
-        Tensor
-            Predicted exit wave with the phase from `psi` and magnitude equal to the square root
-            of `actual_pattern_intensity`.
-        """
-
-        psi_prime = (
-            psi
-            / ((psi.abs() ** 2).sum(1, keepdims=True).sqrt() + 1e-7)
-            * torch.sqrt(actual_pattern_intensity + 1e-7)[:, None]
-        )
-        if constrained_pixel_mask is not None:
-            return torch.where(constrained_pixel_mask[:, None], psi_prime, psi)
-        return psi_prime
-        
     @timer()
     def adjoint_shift_probe_update_direction(self, indices, delta_p, first_mode_only=None):
         """
@@ -848,14 +933,13 @@ class AnalyticalIterativePtychographyReconstructor(
             return delta_p
         if first_mode_only is None:
             first_mode_only = not self.forward_model.subpixel_shift_all_probe_modes
-        orig_shape = delta_p.shape
         fractional_shifts = self.forward_model.get_probe_grid_position_data()[2][indices]
         
         if first_mode_only:
             delta_p_to_shift = delta_p[..., 0, :, :]
         else:
-            delta_p_to_shift = delta_p.reshape(delta_p.shape[0] * delta_p.shape[1], *delta_p.shape[2:])
-            fractional_shifts = fractional_shifts.repeat_interleave(delta_p.shape[1], dim=0)
+            # The modes share their position's shift, which shift_images broadcasts.
+            delta_p_to_shift = delta_p
         
         delta_p_shifted = ip.shift_images(
             delta_p_to_shift, 
@@ -868,5 +952,5 @@ class AnalyticalIterativePtychographyReconstructor(
         if first_mode_only:
             delta_p = torch.cat([delta_p_shifted[..., None, :, :], delta_p[..., 1:, :, :]], dim=-3)
         else:
-            delta_p = delta_p_shifted.reshape(orig_shape)
+            delta_p = delta_p_shifted
         return delta_p

@@ -39,7 +39,24 @@ class LSQMLReconstructorOptions(base.ReconstructorOptions):
     Slices other than the first are always solved independently. For single-slice objects, use
     `single_slice_solve_obj_prb_step_size_jointly` instead.
     """
-    
+
+    # TODO: Change the default to REAL_LSQ in 2.7.0 and remove the announcement warning.
+    obj_prb_joint_step_size_method: enums.ObjProbeJointStepSizeMethods = (
+        enums.ObjProbeJointStepSizeMethods.PTYCHOSHELVES
+    )
+    """
+    How the 2x2 linear system is built when the object/probe step sizes are solved jointly
+    (see `single_slice_solve_obj_prb_step_size_jointly` and
+    `multislice_solve_obj_prb_step_size_jointly`):
+
+    - `PTYCHOSHELVES`: Eq. 22 of Odstrcil (2018) as printed. The off-diagonal terms are complex,
+      the diagonal is damped by 0.1 times its batch mean, the real part of the complex solution
+      is taken, and negative step sizes are clipped to 0.
+    - `REAL_LSQ`: least squares over real step sizes, so every matrix entry is real and the
+      off-diagonal terms are the real parts of the cross terms. The diagonal is damped by 0.02
+      times its batch mean, and negative step sizes are clipped to 0.
+    """
+
     solve_step_sizes_only_using_first_probe_mode: bool = True
     """
     If True, object and probe step sizes will only be calculated using the first probe mode.
@@ -82,6 +99,22 @@ class LSQMLReconstructorOptions(base.ReconstructorOptions):
     
     def check(self, options: "LSQMLOptions"):
         super().check(options)
+        if self.obj_prb_joint_step_size_method == enums.ObjProbeJointStepSizeMethods.PTYCHOSHELVES:
+            logger.warning(
+                "The default LSQML joint object/probe step-size method "
+                "(`obj_prb_joint_step_size_method`) will change from PTYCHOSHELVES to REAL_LSQ "
+                "in Pty-Chi 2.7.0. See https://github.com/AdvancedPhotonSource/pty-chi/discussions/115"
+            )
+        if options.object_options.optimizable:
+            # TODO: Remove this warning in 2.8.0 (two releases after 2.6.0).
+            logger.warning(
+                "Pty-Chi 2.6.0 initializes the LSQML object preconditioner with the "
+                "probe illumination map and uses relative damping in the joint "
+                "step-size solve. Existing `preconditioning_damping_factor` and SGD "
+                "step sizes generally need no conversion, but iteration histories "
+                "can change for all geometries, including angular-spectrum runs. "
+                "See https://github.com/AdvancedPhotonSource/pty-chi/discussions/90"
+            )
         if self.rescale_probe_intensity_in_first_epoch:
             if options.probe_options.power_constraint.enabled:
                 logger.warning(

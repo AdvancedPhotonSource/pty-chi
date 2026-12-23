@@ -3,8 +3,6 @@
 
 from typing import Tuple, TYPE_CHECKING, Optional
 import logging
-import copy
-import math
 
 import torch
 from torch import Tensor
@@ -20,13 +18,11 @@ from ptychi.utils import (
     to_numpy, 
     to_tensor,
     chunked_processing,
-    get_probe_renormalization_factor
 )
 import ptychi.maps as maps
 
 if TYPE_CHECKING:
     import ptychi.api as api
-    from ptychi.propagate import WavefieldPropagator
     from ptychi.data_structures.probe_positions import ProbePositions
     
 logger = logging.getLogger(__name__)
@@ -55,8 +51,6 @@ class SliceSpacings(dsbase.ReconstructParameter):
 class Object(dsbase.ReconstructParameter):
     options: "api.options.base.ObjectOptions"
 
-    pixel_size_m: float = 1.0
-
     def __init__(
         self,
         name: str = "object",
@@ -66,11 +60,17 @@ class Object(dsbase.ReconstructParameter):
     ):
         super().__init__(*args, name=name, options=options, is_complex=True, **kwargs)
         self.pixel_size_m = options.pixel_size_m
+        self.pixel_size_aspect_ratio = options.pixel_size_aspect_ratio
         self.roi_bbox: dsbase.BoundingBox = None
         
         pos_origin_coords = torch.tensor(self.shape, device=torch.get_default_device()) / 2.0
         pos_origin_coords = pos_origin_coords.ceil() - 0.5
         self.register_buffer("pos_origin_coords", pos_origin_coords)
+
+    @property
+    def pixel_height_m(self) -> float:
+        """Pixel height in meters, using the current width and width/height ratio."""
+        return self.pixel_size_m / self.pixel_size_aspect_ratio
 
     def extract_patches(self, positions, patch_shape, *args, **kwargs):
         raise NotImplementedError
@@ -634,22 +634,7 @@ class PlanarObject(Object):
             probe_int = probe.get_mode_and_opr_mode(mode=0, opr_mode=0)[None, ...].abs() ** 2
 
         if sampling is None:
-            probe_pixel_width = (
-                self.pixel_size_m
-                if probe.options.pixel_size_m is None
-                else probe.options.pixel_size_m
-            )
-            probe_aspect_ratio = (
-                self.options.pixel_size_aspect_ratio
-                if probe.options.pixel_size_aspect_ratio is None
-                else probe.options.pixel_size_aspect_ratio
-            )
-            probe_pixel_height = probe_pixel_width / probe_aspect_ratio
-            object_pixel_height = self.pixel_size_m / self.options.pixel_size_aspect_ratio
-            physical_footprint_shape = (
-                max(1, round(probe_int.shape[-2] * probe_pixel_height / object_pixel_height)),
-                max(1, round(probe_int.shape[-1] * probe_pixel_width / self.pixel_size_m)),
-            )
+            physical_footprint_shape = probe.get_shape_on_object_grid(self)
             if physical_footprint_shape != tuple(probe_int.shape[-2:]):
                 probe_int = ip.fourier_resize(probe_int, physical_footprint_shape).real.clamp_min_(0)
 
@@ -690,15 +675,13 @@ class PlanarObject(Object):
         self,
         probe: "ds.probe.Probe",
         probe_positions: "ds.probe_positions.ProbePositions",
-        patterns: Tensor = None,
         use_all_modes: bool = False,
         *,
         sampling: Optional["ip.ObjectSamplingParameters"] = None,
-        propagator: Optional["WavefieldPropagator | type[WavefieldPropagator]"] = None,
     ) -> None:
-        """Update the preconditioner. This function reproduces the behavior
-        of PtychoShelves in `ptycho_solver`: it averages the new illumination
-        map and the old preconditioner to reduce oscillations.
+        """Initialize from the illumination map, then average subsequent maps
+        with the previous preconditioner to reduce oscillations, as in
+        PtychoShelves' ``ptycho_solver``.
         
         Parameters
         ----------
@@ -706,21 +689,16 @@ class PlanarObject(Object):
             The probe to use for the illumination map.
         probe_positions : ds.probe_positions.ProbePositions
             The positions of the probe.
-        patterns : Tensor, optional
-            A (n_scan_points, h, w) tensor giving the diffraction patterns. Only needed
-            if the preconditioner does not exist and needs to be initialized.
         use_all_modes : bool, optional
             Whether to use the sum of all probe modes' intensities for the illumination map.
         sampling : ip.ObjectSamplingParameters, optional
             Sampling parameters passed to ``calculate_illumination_map``.
-        propagator : WavefieldPropagator or type[WavefieldPropagator], optional
-            Detector propagator passed to ``initialize_preconditioner``.
         """
         if self.preconditioner is None:
             self.initialize_preconditioner(
-                probe, probe_positions, patterns, use_all_modes=use_all_modes,
-                sampling=sampling, propagator=propagator,
+                probe, probe_positions, use_all_modes=use_all_modes, sampling=sampling,
             )
+            return
         illum_map = self.calculate_illumination_map(
             probe, probe_positions, use_all_modes=use_all_modes,
             sampling=sampling,
@@ -731,16 +709,11 @@ class PlanarObject(Object):
         self, 
         probe: "ds.probe.Probe", 
         probe_positions: "ds.probe_positions.ProbePositions",
-        patterns: Tensor,
         use_all_modes: bool = False,
         *,
         sampling: Optional["ip.ObjectSamplingParameters"] = None,
-        propagator: Optional["WavefieldPropagator | type[WavefieldPropagator]"] = None,
     ) -> None:
-        """Initialize the preconditioner. This function reproduces the behavior
-        of PtychoShelves in `init_solver` and `load_from_p`: the probe is first
-        renormalized before being used to calculate the illumination map.
-        Diffraction patterns are needed to calculate the renormalization factor.
+        """Initialize ``C_0 = L``, the current probe illumination map.
         
         Parameters
         ----------
@@ -748,26 +721,13 @@ class PlanarObject(Object):
             The probe to use for the illumination map.
         probe_positions : ds.probe_positions.ProbePositions
             The positions of the probe.
-        patterns : ds.patterns.Patterns
-            A (n_scan_points, h, w) tensor giving the diffraction patterns.
         use_all_modes : bool, optional
             Whether to use the sum of all probe modes' intensities for the illumination map.
         sampling : ip.ObjectSamplingParameters, optional
             Sampling parameters passed to ``calculate_illumination_map``.
-        propagator : WavefieldPropagator or type[WavefieldPropagator], optional
-            Detector propagator used to infer probe-plane power from the data.
-            Defaults to Fourier propagation. The angular-spectrum class is
-            accepted; Fourier, Fresnel, and Fraunhofer propagation require an instance.
-            Assumes lossless propagation on the propagating band.
         """
-        probe_data = probe.data
-        probe_renormalization_factor = get_probe_renormalization_factor(patterns, propagator)
-        # sqrt(H*W) converts the inferred probe-plane power to RMS amplitude;
-        # propagation normalization is included in probe_renormalization_factor.
-        probe_data = probe_data / (math.sqrt(probe.shape[-1] * probe.shape[-2]) * 2 * probe_renormalization_factor)
-        probe_temp = ds.probe.Probe(data=probe_data, options=copy.deepcopy(probe.options))
         self.preconditioner = self.calculate_illumination_map(
-            probe_temp, probe_positions, use_all_modes=use_all_modes,
+            probe, probe_positions, use_all_modes=use_all_modes,
             sampling=sampling,
         )
 

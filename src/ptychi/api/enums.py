@@ -62,6 +62,11 @@ class NoiseModels(StrEnum):
     POISSON = auto()
 
 
+class ObjProbeJointStepSizeMethods(StrEnum):
+    PTYCHOSHELVES = auto()
+    REAL_LSQ = auto()
+
+
 class OrthogonalizationMethods(StrEnum):
     GS = auto()
     SVD = auto()
@@ -114,6 +119,12 @@ class ShiftOperators(StrEnum):
     FULL_OBJECT = auto()
 
 
+class NearFieldPropagators(StrEnum):
+    UNSELECTED = auto()
+    ANGULAR_SPECTRUM = auto()
+    FRESNEL_TRANSFORM = auto()
+
+
 class OPRWeightSmoothingMethods(StrEnum):
     MEDIAN = auto()
     POLYNOMIAL = auto()
@@ -148,3 +159,8 @@ class ProbeSupportMethods(StrEnum):
     NONE = auto()
     ELLIPSE = auto()
     RECTANGLE = auto()
+
+
+class ProbeSmoothingMethods(StrEnum):
+    GAUSSIAN = auto()
+    MEDIAN = auto()

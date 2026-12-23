@@ -603,7 +603,8 @@ def shift_images(
     Parameters
     ----------
     images : Tensor
-        A [N, H, W] tensor of images.
+        A [N, H, W] tensor of images, or [N, ..., H, W] where all images under
+        one leading index share its shift (e.g. the probe modes at a position).
     shifts : Tensor
         A [N, 2] tensor of shifts in pixels. Use the same shift values as the
         forward shift operation even if `adjoint` is True; do not flip the sign.
@@ -1132,12 +1133,31 @@ def convolve1d(
 
 
 @timer()
-def gaussian_filter(image, sigma=1, size=3):
+def gaussian_filter(image, sigma=1, size=3, adjoint=False):
+    """Gaussian convolution with replicated edges, or its exact adjoint.
+
+    The adjoint folds contributions from the padded border into the edge pixels;
+    applying the forward filter again would give a different boundary operator.
+    """
     x = torch.arange(-((size - 1) / 2), -((size - 1) / 2) + size, 1, device=image.device)
     gauss_1d = torch.exp(-0.5 * (x / sigma) ** 2)
     kernel = gauss_1d[:, None] * gauss_1d[None, :]
     kernel = kernel / torch.sum(kernel)
-    return convolve2d(image, kernel, padding="same")
+    if not adjoint:
+        return convolve2d(image, kernel, padding="same")
+    shape = image.shape
+    pad = size // 2
+    expanded = torch.nn.functional.conv_transpose2d(
+        image.reshape(-1, 1, *shape[-2:]), kernel[None, None].to(image.dtype)
+    )
+    # Transpose of replicate padding, first along x and then along y.
+    x = (torch.arange(expanded.shape[-1], device=image.device) - pad).clamp(0, shape[-1] - 1)
+    folded_x = expanded.new_zeros((*expanded.shape[:-1], shape[-1]))
+    folded_x.index_add_(-1, x, expanded)
+    y = (torch.arange(expanded.shape[-2], device=image.device) - pad).clamp(0, shape[-2] - 1)
+    result = expanded.new_zeros((*expanded.shape[:-2], *shape[-2:]))
+    result.index_add_(-2, y, folded_x)
+    return result.reshape(shape)
 
 
 @timer()
@@ -1256,16 +1276,18 @@ def total_variation_2d_chambolle(
         grad_y, grad_x = nearest_neighbor_gradient(div(xi) - image / lmbda, "forward")
         gdv = torch.stack([grad_y, grad_x], dim=-1)
 
-        # Isotropic
-        d = torch.sqrt(torch.sum(gdv**2, dim=-1, keepdim=True))
+        # Isotropic. Use |g|^2 so that d is the real Euclidean norm of the
+        # gradient also for complex images (treated as 2-channel real images).
+        d = torch.sqrt(torch.sum(gdv.abs() ** 2, dim=-1, keepdim=True))
 
         xi = (xi + tau * gdv) / (1 + tau * d)
 
         # Reconstruct
         image = image - lmbda * div(xi)
 
-    # Prevent pushing values to 0
-    image = torch.sum(x0 * image) / torch.sum(image**2) * image
+    # Prevent pushing values to 0: rescale by the least-squares optimal
+    # factor argmin_c ||x0 - c * image||^2 (conjugate is a no-op for real images).
+    image = torch.sum(image.conj() * x0) / torch.sum(image.abs() ** 2) * image
     return image
 
 
@@ -1373,6 +1395,34 @@ def median_filter_1d(x: Tensor, window_size: int = 5):
     for i in range(rad, x.shape[-1] - rad):
         y[..., i] = torch.median(x[..., i - rad : i - rad + window_size], dim=-1).values
     return y
+
+
+@timer()
+def median_filter_2d(image: Tensor, window_size: int = 3) -> Tensor:
+    """
+    Apply a square median filter to 2D images with reflected edges.
+
+    Parameters
+    ----------
+    image : Tensor
+        A (..., H, W) real tensor of images.
+    window_size : int
+        The side length of the window. Must be odd.
+
+    Returns
+    -------
+    Tensor
+        A (..., H, W) tensor of filtered images.
+    """
+    if window_size % 2 != 1:
+        raise ValueError("Window size must be odd.")
+    orig_shape = image.shape
+    image = image.reshape(-1, 1, *orig_shape[-2:])
+    rad = window_size // 2
+    image = torch.nn.functional.pad(image, (rad, rad, rad, rad), mode="reflect")
+    # (N, window_size ** 2, H * W)
+    patches = torch.nn.functional.unfold(image, kernel_size=window_size)
+    return torch.median(patches, dim=1).values.reshape(orig_shape)
 
 
 @timer()
@@ -1767,6 +1817,45 @@ def central_crop_or_pad(img: Tensor, target_size: tuple[int, int]) -> Tensor:
         elif img.shape[-2 + i] < target_size[-2 + i]:
             img = central_pad(img, target_size_current_dim)
     return img
+
+
+@timer()
+def sum_bin_2d(img: Tensor, factor: int, adjoint: bool = False) -> Tensor:
+    """
+    Sum non-overlapping ``factor`` x ``factor`` blocks of the last two dimensions.
+
+    Output pixel ``(i, j)`` collects input rows ``[i * factor, (i + 1) * factor)`` and
+    the same range of columns, so in unshifted FFT ordering the zero-frequency sample
+    opens the first block. With ``adjoint=True`` this returns the exact transpose, which
+    repeats each pixel into a ``factor`` x ``factor`` block.
+
+    Parameters
+    ----------
+    img : Tensor
+        A (..., H, W) real or complex tensor. Without ``adjoint``, H and W must be
+        divisible by ``factor``.
+    factor : int
+        The positive binning factor. A factor of 1 returns ``img`` unchanged.
+    adjoint : bool
+        Apply the transpose, mapping (..., H, W) to (..., factor * H, factor * W).
+
+    Returns
+    -------
+    Tensor
+        The binned image(s), or with ``adjoint`` the block-replicated image(s).
+    """
+    if factor == 1:
+        return img
+    *lead, h, w = img.shape
+    if adjoint:
+        return img[..., :, None, :, None].expand(*lead, h, factor, w, factor).reshape(
+            *lead, h * factor, w * factor
+        )
+    if h % factor or w % factor:
+        raise ValueError(
+            f"Image shape ({h}, {w}) is not divisible by the binning factor {factor}."
+        )
+    return img.reshape(*lead, h // factor, factor, w // factor, factor).sum((-3, -1))
 
 
 def fourier_resize(

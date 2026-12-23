@@ -2,6 +2,7 @@
 # Full license accessible at https://github.com//AdvancedPhotonSource/pty-chi/blob/main/LICENSE
 
 import torch
+import torch.distributed as dist
 import ptychi.image_proc as ip
 import ptychi.api as api
 from ptychi.timing.timer_utils import timer
@@ -28,6 +29,7 @@ class PositionCorrection:
         unique_probes: torch.Tensor,
         object_step_size: float,
         object_gradients=None,
+        distributed=False,
     ):
         """
         Calculate the position update step direction using the selected position correction function.
@@ -56,6 +58,8 @@ class PositionCorrection:
             shape (batch_size, height, width). A zero-argument callable is
             evaluated only for gradient correction and may return None to use
             the configured patch-gradient approximation.
+        distributed : bool
+            Whether the positions in this minibatch are split across ranks.
 
         Returns
         -------
@@ -66,7 +70,7 @@ class PositionCorrection:
             if callable(object_gradients):
                 object_gradients = object_gradients()
             return self.get_gradient_update(
-                chi, obj_patches, unique_probes, object_gradients=object_gradients
+                chi, obj_patches, unique_probes, object_gradients=object_gradients, distributed=distributed
             )
         elif self.options.correction_type is api.PositionCorrectionTypes.CROSS_CORRELATION:
             return self.get_cross_correlation_update(
@@ -113,7 +117,7 @@ class PositionCorrection:
     @timer()
     def get_gradient_update(
         self, chi: torch.Tensor, obj_patches: torch.Tensor, probe: torch.Tensor, eps=1e-6,
-        object_gradients=None,
+        object_gradients=None, distributed=False,
     ):
         """
         Calculate the update direction for probe positions. This routine calculates the gradient with regards
@@ -162,12 +166,17 @@ class PositionCorrection:
         pdodx = dodx * probe
         dldx = (torch.real(pdodx.conj() * chi_m0)).sum(-1).sum(-1)
         denom_x = (pdodx.abs() ** 2).sum(-1).sum(-1)
-        dldx = dldx / (denom_x + max(denom_x.max(), eps))
 
         pdody = dody * probe
         dldy = (torch.real(pdody.conj() * chi_m0)).sum(-1).sum(-1)
         denom_y = (pdody.abs() ** 2).sum(-1).sum(-1)
-        dldy = dldy / (denom_y + max(denom_y.max(), eps))
+        # Each axis uses its own maximum over the whole minibatch.
+        maxima = torch.stack((denom_y.max(), denom_x.max()))
+        if distributed:
+            dist.all_reduce(maxima, op=dist.ReduceOp.MAX)
+        max_y, max_x = maxima.clamp_min(eps).unbind()
+        dldy = dldy / (denom_y + max_y)
+        dldx = dldx / (denom_x + max_x)
 
         delta_pos = torch.stack([dldy, dldx], dim=1)
 

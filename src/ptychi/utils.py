@@ -4,6 +4,7 @@
 from typing import Union, Literal, Callable, Optional, Sequence, TYPE_CHECKING
 import math
 import gc
+import operator
 
 import torch
 from torch import Tensor
@@ -29,11 +30,85 @@ def get_suggested_object_size(positions_px, probe_shape, extra=0):
     return (int(h), int(w))
 
 
+def get_suggested_wave_grid_size(
+    detector_shape: Sequence[int],
+    detector_pitch_m: Union[float, Sequence[float]],
+    wavelength_m: float,
+    propagation_distance_m: float,
+    binning_factor: int = 1,
+) -> tuple[int, int]:
+    """Return the smallest near-field wave grid, (height, width), that samples both
+    propagators at the detector pitch.
+
+    With ``simulated_intensity_binning_factor`` U, the simulated detector pitch along an
+    axis is ``q = p / U`` for the detector pitch ``p``. On a wave grid of ``N`` pixels,
+    angular spectrum gives that pitch with the pixel size ``q``, and the Fresnel transform
+    with ``wavelength * abs(z) / (N * q)``. Substituting either into its sampling condition
+    gives the same bound, ``N >= wavelength * abs(z) / q**2``: a sampling number
+    ``S = N * q**2 / (wavelength * abs(z))`` of at least 1. The returned size is, along
+    each axis, the smallest multiple of U that meets this bound and bins onto at least the
+    detector size. The bound allows the relative tolerance
+    :data:`ptychi.propagate.PROPAGATOR_SAMPLING_RTOL` of the forward model's sampling check,
+    so the returned grid passes it.
+
+    A larger grid also works. For the Fresnel transform, compute the pixel size from the
+    grid size actually used.
+
+    Parameters
+    ----------
+    detector_shape : Sequence[int]
+        The detector size in pixels, (height, width).
+    detector_pitch_m : float | Sequence[float]
+        The physical detector pixel pitch in meters, for both axes or as (y, x).
+    wavelength_m : float
+        The wavelength in meters.
+    propagation_distance_m : float
+        The free-space propagation distance in meters. Its sign is ignored.
+    binning_factor : int
+        The ``simulated_intensity_binning_factor``.
+
+    Returns
+    -------
+    tuple[int, int]
+        The suggested wave-grid size (height, width).
+    """
+    binning_factor = operator.index(binning_factor)
+    if binning_factor < 1:
+        raise ValueError(f"`binning_factor` must be at least 1, got {binning_factor}.")
+    detector_shape = tuple(operator.index(n) for n in detector_shape)
+    if len(detector_shape) != 2 or min(detector_shape) < 1:
+        raise ValueError(f"`detector_shape` must be two positive sizes, got {detector_shape}.")
+    pitches = (
+        (detector_pitch_m, detector_pitch_m) if np.ndim(detector_pitch_m) == 0
+        else tuple(detector_pitch_m)
+    )
+    if len(pitches) != 2 or not all(math.isfinite(p) and p > 0 for p in pitches):
+        raise ValueError(
+            f"`detector_pitch_m` must be positive and finite, got {detector_pitch_m}."
+        )
+    if not (math.isfinite(wavelength_m) and wavelength_m > 0):
+        raise ValueError(f"`wavelength_m` must be positive and finite, got {wavelength_m}.")
+    if not (math.isfinite(propagation_distance_m) and propagation_distance_m != 0):
+        raise ValueError(
+            "`propagation_distance_m` must be finite and nonzero, got "
+            f"{propagation_distance_m}."
+        )
+
+    size = []
+    for detector_size, pitch in zip(detector_shape, pitches):
+        min_wave_pixels = wavelength_m * abs(propagation_distance_m) / (pitch / binning_factor) ** 2
+        min_bins = math.ceil(
+            min_wave_pixels / binning_factor * (1 - propagate.PROPAGATOR_SAMPLING_RTOL)
+        )
+        size.append(binning_factor * max(detector_size, min_bins))
+    return tuple(size)
+
+
 def rescale_probe(
     probe: Union[ndarray, Tensor],
     patterns: Union[ndarray, Tensor],
     weights: Optional[Union[ndarray, Tensor]] = None,
-    propagator: Optional["propagate.WavefieldPropagator | type[propagate.WavefieldPropagator]"] = None,
+    propagator: Optional["propagate.WavefieldPropagator"] = None,
 ) -> Union[ndarray, Tensor]:
     """
     Scale probe so that the sum of intensity matches that of the diffraction patterns.
@@ -46,23 +121,17 @@ def rescale_probe(
         A (n, h, w) tensor of diffraction patterns.
     weights : Tensor, optional
         A (n_points, n_opr_modes) tensor of weights for each OPR mode.
-    propagator : WavefieldPropagator or type[WavefieldPropagator], optional
-        Detector propagator, defaulting to the unnormalized Fourier transform.
-        The angular-spectrum class assumes conserved power on the propagating
-        band. Fourier propagation requires an instance for its FFT norm;
-        Fresnel and Fraunhofer propagation require an instance for their
-        geometry-dependent intensity scale. An angular-spectrum instance evaluates
-        propagation to account for evanescent filtering. Other built-in propagators
-        use the source-plane power and their intensity scaling factor directly.
+    propagator : WavefieldPropagator, optional
+        Propagator to evaluate when propagation filters the wavefield, such as
+        angular-spectrum propagation with evanescent modes. By default, use
+        source-plane power, assuming lossless propagation and unit object
+        transmission. Squared probe magnitudes and patterns are counts per pixel.
 
     Returns
     -------
     scaled_probe : Tensor
         The scaled probe.
     """
-    if propagator is None:
-        propagator = propagate.FourierPropagator()
-
     probe_tensor = torch.tensor(probe)
     
     if probe_tensor.ndim == 4:
@@ -74,15 +143,8 @@ def rescale_probe(
         weights = weights.mean(dim=0) 
         probe_tensor = (probe_tensor * weights[:, None, None, None]).sum(0)
 
-    if isinstance(propagator, type) or isinstance(
-        propagator,
-        (propagate.FourierPropagator, propagate.FresnelTransformPropagator,
-         propagate.FraunhoferPropagator),
-    ):
-        intensity_scale = propagate.get_intensity_scaling_factor(
-            propagator, probe_tensor.shape[-2:]
-        )
-        i_probe = torch.abs(probe_tensor).square().sum() * intensity_scale
+    if propagator is None:
+        i_probe = torch.abs(probe_tensor).square().sum()
     else:
         i_probe = torch.abs(propagator.propagate_forward(probe_tensor)).square().sum()
     i_probe = i_probe.detach().cpu().numpy()
@@ -187,39 +249,31 @@ def generate_secondary_probe_modes_hermite(probe: Tensor, m: int, n: int) -> Ten
     return h
 
 
-@timer()
-def get_probe_renormalization_factor(
-    patterns: Tensor | ndarray,
-    propagator: Optional["propagate.WavefieldPropagator | type[propagate.WavefieldPropagator]"] = None,
-) -> float:
+def get_constrained_pixel_mask(
+    valid_pixel_mask: Optional[Tensor],
+    exclude_measured_pixels_below: Optional[float],
+    y_true: Tensor,
+) -> Tensor:
+    """Return a boolean (N, H, W) mask of constrained detector measurements.
+
+    Broadcast the shared (H, W) valid-pixel mask to the measured batch and
+    retain only raw measurements strictly above the optional threshold.
+    The threshold uses supplied measurement units, before response correction.
+    The output is on y_true's device; omitted restrictions include all pixels.
     """
-    Calculate the inverse square root of the maximum probe-plane power inferred
-    from the diffraction patterns, assuming lossless propagation.
-    
-    Parameters
-    ----------
-    patterns : Tensor | ndarray
-        A (n, h, w) buffer of diffraction patterns.
-    propagator : WavefieldPropagator or type[WavefieldPropagator], optional
-        Propagator used to convert detector sums to probe-plane sums. Defaults
-        to Fourier propagation. The angular-spectrum class is accepted;
-        Fourier, Fresnel, and Fraunhofer propagation require an instance.
-        See :func:`ptychi.propagate.get_intensity_scaling_factor` for the
-        normalization and propagating-band assumption.
-    
-    Returns
-    -------
-    float
-        ``sqrt(intensity_scaling_factor / max_detector_power)``.
-    """
-    if isinstance(patterns, Tensor):
-        patterns = patterns.detach().cpu().numpy()
-    if propagator is None:
-        propagator = propagate.FourierPropagator()
-    intensity_scale = propagate.get_intensity_scaling_factor(propagator, patterns.shape[-2:])
-    max_power = np.max(np.sum((patterns), axis=(1, 2))) / intensity_scale
-    return np.sqrt(1 / max_power)
-            
+    constrained_pixel_mask = torch.ones_like(y_true, dtype=torch.bool)
+    if valid_pixel_mask is not None:
+        constrained_pixel_mask = valid_pixel_mask.to(y_true.device)
+        constrained_pixel_mask = constrained_pixel_mask.unsqueeze(0).expand(
+            y_true.shape[0], -1, -1
+        )
+    if exclude_measured_pixels_below is not None:
+        constrained_pixel_mask = torch.logical_and(
+            constrained_pixel_mask,
+            y_true > exclude_measured_pixels_below,
+        )
+    return constrained_pixel_mask
+
 
 def generate_initial_object(shape: tuple[int, ...], method: Literal["random"] = "random") -> Tensor:
     if method == "random":
