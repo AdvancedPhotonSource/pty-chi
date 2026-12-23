@@ -11,7 +11,7 @@ from ptychi.reconstructors.base import (
 )
 from ptychi.metrics import MSELossOfSqrt, validate_predicted_intensity
 from ptychi.maths import reprod, redot
-from ptychi.utils import get_default_complex_dtype, get_constrained_pixel_mask
+from ptychi.utils import get_constrained_pixel_mask
 from ptychi.api.enums import ShiftOperators
 import ptychi.forward_models as fm
 import ptychi.image_proc as ip
@@ -19,6 +19,9 @@ import ptychi.image_proc as ip
 if TYPE_CHECKING:
     import ptychi.api as api
     import ptychi.data_structures.parameter_group as pg
+
+FIRST_ORDERS = ((1, 0), (0, 1))
+SECOND_ORDERS = ((2, 0), (1, 1), (0, 2))
 
 
 class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
@@ -58,16 +61,12 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
         self.eps = 1e-8
         # cg varibales
         if self.options.method == "CG":
-            self.eta_op = torch.empty(
-                (len(dataset), 1, *self.parameter_group.probe.get_spatial_shape()),
-                dtype=get_default_complex_dtype(),
-            )
-            self.eta_pos = torch.empty([dataset.patterns.shape[0],2])
-            
+            self.eta_pos = torch.empty([dataset.patterns.shape[0], 2])
+
     def build_forward_model(self):
         # BHReconstructor requires subpixel shifts on the object, not the probe.
         self.forward_model = fm.PlanarPtychographyForwardModel(
-            parameter_group=self.parameter_group, 
+            parameter_group=self.parameter_group,
             retain_intermediates=True,
             detector_size=tuple(self.dataset.patterns.shape[-2:]),
             wavelength_m=self.dataset.wavelength_m,
@@ -186,9 +185,7 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
             delta_o = delta_o.unsqueeze(0)
             delta_p_all_modes = delta_p[None, :, :]
             delta_pos = torch.zeros_like(probe_positions.data)
-            delta_pos[indices] = self.forward_model.probe_displacements_to_object_pixels(
-                delta_pos0
-            )
+            delta_pos[indices] = self.forward_model.probe_displacements_to_object_pixels(delta_pos0)
 
         elif o_opt and p_opt and (not pos_opt):
             (delta_o, delta_p) = self.compute_updates_object_probe(op, p, psi_far, gradF, d)
@@ -208,70 +205,47 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
 
         return (delta_o, delta_p_all_modes, delta_pos), y
 
-    def refresh_object_direction_patches(self, direction, positions, patches):
-        r"""Resample a cached object search direction at the current positions.
-
-        FULL_OBJECT returns :math:`\widetilde{\Delta O}(u+q_y-(p_y-1)/2,
-        v+q_x-(p_x-1)/2)` on the fixed retained support, with zero padded
-        margins. Here :math:`q` is the current absolute probe-grid center and
-        :math:`p` is the probe shape. PATCH retains its cached ``patches``.
-        """
-        if self.forward_model.resolved_shift_operator != ShiftOperators.FULL_OBJECT:
-            return patches
-        return self.forward_model.object_sampling_derivative(positions, (0, 0), direction)
+    def object_direction_patches(self, direction):
+        """Sample a native-grid object direction at the current positions."""
+        if self.forward_model.resolved_shift_operator == ShiftOperators.FULL_OBJECT:
+            return self.forward_model.object_sampling_derivative(self.positions, (0, 0), direction)
+        if self.forward_model.resampling_enabled:
+            direction = ip.fourier_resize(direction, self.forward_model.probe_grid_object_shape)
+        return self.forward_model.extract_probe_grid_patches(
+            direction,
+            self.positions,
+            self.parameter_group.probe.get_spatial_shape(),
+            integer_mode=False,
+        )[:, None]
 
     def position_directional_derivative(
         self, patches, positions, direction, *, object_array=None, second_direction=None
     ):
-        r"""Evaluate first or mixed second position derivatives for BH curvature.
-
-        For each position, let :math:`S(q)` denote its sampled object patch
-        and :math:`d=(d_y,d_x)` the supplied ``direction`` in probe-grid pixels.
-        With no ``second_direction``, return
-
-        .. math::
-
-            D_d S = d_y\partial_{q_y}S + d_x\partial_{q_x}S.
-
-        With ``second_direction`` :math:`e=(e_y,e_x)`, return
-
-        .. math::
-
-            D_e D_d S = d_y e_y\partial_{q_y}^2 S
-                + (d_y e_x+d_x e_y)\partial_{q_y}\partial_{q_x}S
-                + d_x e_x\partial_{q_x}^2 S.
-
-        Directions are held fixed during differentiation. FULL_OBJECT uses
-        probe-grid derivatives of the complete object before cropping,
-        provided by ``object_sampling_derivative``.
-        ``positions`` are in native object pixels; ``object_array`` optionally
-        supplies a native-grid object update direction in place of the object.
-
-        PATCH Fourier-differentiates ``patches`` on their own periodic grid:
-        the multiplier is :math:`2\pi i(f_y d_y+f_x d_x)`, multiplied by
-        :math:`2\pi i(f_y e_y+f_x e_x)` for the second derivative. The output
-        retains shape ``(batch_size, n_slices, probe_height, probe_width)``.
-        """
+        """First (D_d S) or mixed second (D_e D_d S) position derivative of sampled patches."""
         if self.forward_model.resolved_shift_operator == ShiftOperators.FULL_OBJECT:
-            def derivative(order):
-                return self.forward_model.object_sampling_derivative(positions, order, object_array)
             dy, dx = direction[:, 0, None, None, None], direction[:, 1, None, None, None]
             if second_direction is None:
-                return dy * derivative((1, 0)) + dx * derivative((0, 1))
+                sy, sx = self.position_derivatives(patches, positions, FIRST_ORDERS, object_array)
+                return dy * sy + dx * sx
             ey = second_direction[:, 0, None, None, None]
             ex = second_direction[:, 1, None, None, None]
-            return (
-                dy * ey * derivative((2, 0))
-                + (dy * ex + dx * ey) * derivative((1, 1))
-                + dx * ex * derivative((0, 2))
+            syy, sxy, sxx = self.position_derivatives(
+                patches, positions, SECOND_ORDERS, object_array
             )
+            return dy * ey * syy + (dy * ex + dx * ey) * sxy + dx * ex * sxx
         fy = torch.fft.fftfreq(patches.shape[-2], device=patches.device)
         fx = torch.fft.fftfreq(patches.shape[-1], device=patches.device)
+
         def factor(vector):
-            return 2j * torch.pi * (
-                fy[None, None, :, None] * vector[:, 0, None, None, None]
-                + fx[None, None, None, :] * vector[:, 1, None, None, None]
+            return (
+                2j
+                * torch.pi
+                * (
+                    fy[None, None, :, None] * vector[:, 0, None, None, None]
+                    + fx[None, None, None, :] * vector[:, 1, None, None, None]
+                )
             )
+
         multiplier = factor(direction)
         if second_direction is not None:
             multiplier = multiplier * factor(second_direction)
@@ -280,24 +254,23 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
     def compute_updates_object(self, op, p, psi_far, gradF, d):
         grad_o, grad_op = self.gradient_o(p, gradF)
 
-        if self.current_epoch == 0 or self.options.method == "GD":
-            eta_o = -grad_o
-            eta_op = -grad_op
-        elif self.options.method == "CG":
+        if self.options.method == "CG" and self.current_epoch > 0:
             eta_o = self.eta_o
-            eta_op = self.refresh_object_direction_patches(
-                eta_o, self.positions, self.eta_op[self.indices]
-            )
-
-            beta = self.calc_beta_object(p, d, psi_far, grad_op, eta_op)
+            eta_op = self.object_direction_patches(eta_o)
+            Qgg, Bge, Qee = self.calc_hessian3_object(p, d, psi_far, grad_op, eta_op)
+            beta = Bge / Qee
             eta_o = -grad_o + beta * eta_o
             eta_op = -grad_op + beta * eta_op
 
+            top = -redot(grad_o, eta_o)
+            alpha = self.fused_step_length(top, beta, Qgg, Bge, Qee)
+        else:
+            eta_o = -grad_o
+            eta_op = -grad_op
+            alpha = self.calc_alpha_object(p, grad_o, eta_o, d, psi_far, eta_op)
+
         if self.options.method == "CG":
             self.eta_o = eta_o
-            self.eta_op[self.indices] = eta_op
-
-        alpha = self.calc_alpha_object(p, grad_o, eta_o, d, psi_far, eta_op)
 
         # normalize with the batch size
         alpha *= op.shape[0] / self.batch_size
@@ -308,88 +281,115 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
 
     def compute_updates_object_probe(self, op, p, psi_far, gradF, d):
         grad_o, grad_op = self.gradient_o(p, gradF)
-        grad_p = self.parameter_group.probe.options.rho * self.gradient_p(op, gradF)
+        grad_p = self.probe_rho(p) * self.gradient_p(op, gradF)
 
-        if self.current_epoch == 0 or self.options.method == "GD":
-            eta_o = -grad_o
-            eta_op = -grad_op
-            eta_p = -grad_p
-        elif self.options.method == "CG":
-            # intermediate variables for the CG
+        if self.options.method == "CG" and self.current_epoch > 0:
             eta_o = self.eta_o
-            eta_op = self.refresh_object_direction_patches(
-                eta_o, self.positions, self.eta_op[self.indices]
-            )
+            eta_op = self.object_direction_patches(eta_o)
             eta_p = self.eta_p
-
-            beta = self.calc_beta_object_probe(
+            Qgg, Bge, Qee = self.calc_hessian3_object_probe(
                 p, grad_p, eta_p, d, gradF, psi_far, op, grad_op, eta_op
             )
+            beta = Bge / Qee
             eta_o = -grad_o + beta * eta_o
             eta_op = -grad_op + beta * eta_op
             eta_p = -grad_p + beta * eta_p
 
+            top = -redot(grad_o, eta_o) - redot(grad_p, eta_p)
+            alpha = self.fused_step_length(top, beta, Qgg, Bge, Qee)
+        else:
+            eta_o = -grad_o
+            eta_op = -grad_op
+            eta_p = -grad_p
+            alpha = self.calc_alpha_object_probe(
+                p, grad_o, grad_p, eta_o, eta_p, d, gradF, psi_far, op, eta_op
+            )
+
         if self.options.method == "CG":
             self.eta_o = eta_o
-            self.eta_op[self.indices] = eta_op
             self.eta_p = eta_p
-
-        alpha = self.calc_alpha_object_probe(
-            p, grad_o, grad_p, eta_o, eta_p, d, gradF, psi_far, op, eta_op
-        )
 
         # normalize with the batch size
         alpha *= op.shape[0] / self.batch_size
 
         delta_o = alpha * eta_o
-        delta_p = self.parameter_group.probe.options.rho * alpha * eta_p
+        delta_p = self.probe_rho(p) * alpha * eta_p
         return (delta_o, delta_p)
 
     def compute_updates_object_probe_positions(self, op, p, pos, psi_far, gradF, d):
-        grad_o, grad_op = self.gradient_o(p, gradF)
-        grad_p = self.parameter_group.probe.options.rho * self.gradient_p(op, gradF)
-        grad_pos = self.parameter_group.probe_positions.options.rho * self.gradient_pos(
-            op, p, pos, gradF
-        )
+        gradF_o = self.patch_gradient(p, gradF)
+        grad_o, grad_op = self.gradient_o(p, gradF, gradF_o)
+        if self.patch_shift:
+            gradF_o = torch.fft.fft2(gradF_o)  # position projections are taken by Parseval
+        grad_p = self.probe_rho(p) * self.gradient_p(op, gradF)
+        grad_pos, op_derivs = self.gradient_pos(op, pos, gradF_o)
+        grad_pos = self.parameter_group.probe_positions.options.rho * grad_pos
 
-        if self.current_epoch == 0 or self.options.method == "GD":
-            eta_o = -grad_o
-            eta_op = -grad_op
-            eta_p = -grad_p
-            eta_pos = -grad_pos
-        elif self.options.method == "CG":
-            # intermediate variables for the CG
+        if self.options.method == "CG" and self.current_epoch > 0:
             eta_o = self.eta_o
-            eta_op = self.refresh_object_direction_patches(
-                eta_o, self.positions, self.eta_op[self.indices]
-            )
+            eta_op = self.object_direction_patches(eta_o)
             eta_p = self.eta_p
             eta_pos = self.eta_pos[self.indices]
-
-            beta = self.calc_beta_object_probe_positions(
-                p, grad_p, eta_p, grad_pos, eta_pos, d, gradF, psi_far, op, grad_op, eta_op,
-                do1=grad_o, do2=eta_o,
+            projections = self.hessian_position_projections(
+                gradF_o, op, op_derivs, (grad_op, grad_o), (eta_op, eta_o)
             )
+            del gradF_o
+            Qgg, Bge, Qee = self.calc_hessian3_object_probe_positions(
+                p,
+                grad_p,
+                eta_p,
+                grad_pos,
+                eta_pos,
+                d,
+                gradF,
+                psi_far,
+                op,
+                grad_op,
+                eta_op,
+                op_derivs,
+                projections,
+            )
+            beta = Bge / Qee
             eta_o = -grad_o + beta * eta_o
             eta_op = -grad_op + beta * eta_op
             eta_p = -grad_p + beta * eta_p
             eta_pos = -grad_pos + beta * eta_pos
 
+            top = -redot(grad_o, eta_o) - redot(grad_p, eta_p) - torch.sum(grad_pos * eta_pos)
+            alpha = self.fused_step_length(top, beta, Qgg, Bge, Qee)
+        else:
+            eta_o = -grad_o
+            eta_op = -grad_op
+            eta_p = -grad_p
+            eta_pos = -grad_pos
+            del gradF_o
+            alpha = self.calc_alpha_object_probe_positions(
+                p,
+                grad_o,
+                grad_p,
+                grad_pos,
+                eta_o,
+                eta_p,
+                eta_pos,
+                d,
+                gradF,
+                psi_far,
+                op,
+                eta_op,
+                op_derivs,
+            )
+        del op_derivs
+
         if self.options.method == "CG":
             self.eta_o = eta_o
-            self.eta_op[self.indices] = eta_op
             self.eta_p = eta_p
             self.eta_pos[self.indices] = eta_pos
-
-        alpha = self.calc_alpha_object_probe_positions(
-            p, grad_o, grad_p, grad_pos, eta_o, eta_p, eta_pos, d, gradF, psi_far, op, eta_op
-        )
 
         # normalize with the batch size
         alpha *= op.shape[0] / self.batch_size
 
         delta_o = alpha * eta_o
-        delta_p = self.parameter_group.probe.options.rho * alpha * eta_p
+        delta_p = self.probe_rho(p) * alpha * eta_p
         delta_pos = self.parameter_group.probe_positions.options.rho * alpha * eta_pos
 
         return (delta_o, delta_p, delta_pos)
@@ -414,9 +414,7 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
         validate_predicted_intensity(y[mask])
         amplitude = torch.where(mask, y, 1).sqrt() + self.eps
         residual = torch.where(mask, 1 - d[:, 0] / amplitude, 0)
-        td = psi_far * model.intensity_to_detector_adjoint(
-            residual, psi_far.shape[-2:]
-        )[:, None]
+        td = psi_far * model.intensity_to_detector_adjoint(residual, psi_far.shape[-2:])[:, None]
         res = 2 * self.forward_model.free_space_propagator.propagate_backward(td)
         return res
 
@@ -448,27 +446,64 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
         d2y = model.map_intensity_to_detector(
             2 * reprod(psi_far1, psi_far2).sum(1), include_offset=False
         )
-        curvature = (
-            (1 - data[:, 0] / amplitude) * d2y
-            + data[:, 0] / (2 * amplitude**3) * dy1 * dy2
-        )
+        curvature = (1 - data[:, 0] / amplitude) * d2y + data[:, 0] / (2 * amplitude**3) * dy1 * dy2
         return torch.where(mask, curvature, 0).sum()
 
-    def gradient_o(self, p, gradF):
+    def hessianF3(self, psi_far, psi_far1, psi_far2, data):
+        """`hessianF` for (1, 1), (1, 2), (2, 2) in one pass."""
+
+        model = self.forward_model
+        y = model.map_intensity_to_detector(psi_far.abs().square().sum(1))
+        mask = self.current_constrained_pixel_mask[:, 0]
+        amplitude = torch.where(mask, y, 1).sqrt() + self.eps
+        w1 = torch.where(mask, 1 - data[:, 0] / amplitude, 0)
+        w2 = torch.where(mask, data[:, 0] / (2 * amplitude**3), 0)
+        del y, amplitude
+
+        def intensity_variation(a, b):
+            return model.map_intensity_to_detector(2 * reprod(a, b).sum(1), include_offset=False)
+
+        dy1 = intensity_variation(psi_far, psi_far1)
+        dy2 = intensity_variation(psi_far, psi_far2)
+        h11 = torch.sum(w1 * intensity_variation(psi_far1, psi_far1) + w2 * dy1 * dy1)
+        h12 = torch.sum(w1 * intensity_variation(psi_far1, psi_far2) + w2 * dy1 * dy2)
+        h22 = torch.sum(w1 * intensity_variation(psi_far2, psi_far2) + w2 * dy2 * dy2)
+        return h11, h12, h22
+
+    def fused_step_length(self, top, beta, Qgg, Bge, Qee):
+        """Step length along eta_new = -g + beta*eta, using
+        B(eta_new, eta_new) = Qgg - 2 beta Bge + beta^2 Qee; non-positive curvature
+        is replaced by its absolute value to keep the step downhill."""
+        bottom = beta * beta * Qee - 2 * beta * Bge + Qgg
+        scale = torch.abs(beta * beta * Qee) + torch.abs(2 * beta * Bge) + torch.abs(Qgg)
+        fallback = torch.where(bottom != 0, torch.abs(bottom), 1e-6 * scale)
+        bottom = torch.where(bottom > 1e-6 * scale, bottom, fallback)
+        return top / bottom
+
+    def probe_rho(self, p):
+        """Probe step weight: `rho` times the RMS probe amplitude, so `rho` is dimensionless."""
+        return self.parameter_group.probe.options.rho * p.abs().square().mean().sqrt()
+
+    def patch_gradient(self, p, gradF):
+        """Mode-summed gradient with respect to the object patches, sum_mu conj(p_mu) gradF_mu."""
+        return torch.sum(torch.conj(p) * gradF, dim=1)
+
+    def gradient_o(self, p, gradF, gradF_o=None):
         """
         Gradient with respect to the object.
 
         Summed over probe modes (dim=1), since the object is illuminated by
         every mutually incoherent mode. Contrast with `gradient_p`, where each
-        probe mode keeps its own, unsummed gradient.
+        probe mode keeps its own, unsummed gradient. `gradF_o` optionally
+        supplies a precomputed `patch_gradient(p, gradF)`.
         """
 
-        tmp = torch.conj(p) * gradF
-        tmp = torch.sum(tmp, dim=1)
+        if gradF_o is None:
+            gradF_o = self.patch_gradient(p, gradF)
 
         grad_probe_grid = self.forward_model.place_object_patches_on_probe_grid(
             self.positions,
-            tmp,
+            gradF_o,
             integer_mode=False,
         )
         grad_o = self.forward_model.object_update_to_native_grid(grad_probe_grid)
@@ -492,19 +527,17 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
 
         return torch.sum(torch.conj(op) * gradF, axis=0)
 
-    def gradient_pos(self, op, p, pos, gradF):
-        """Gradient with respect to positions"""
+    def gradient_pos(self, op, pos, gradF_o):
+        """Gradient with respect to positions, and `op_derivs` for `shift_derivative`:
+        fft2 of the patches for the patch operator (gradF_o given as fft2),
+        else (dS/dq_y, dS/dq_x)."""
 
-        direction = torch.zeros_like(pos)
-        direction[:, 0] = 1
-        dt1 = self.position_directional_derivative(op, pos, direction)
-        dt2 = self.position_directional_derivative(op, pos, direction.flip(-1))
-
-        grad_pos = torch.zeros_like(pos)
-        grad_pos[:, 0] = redot(gradF, p * dt1, axis=(1, 2, 3))
-        grad_pos[:, 1] = redot(gradF, p * dt2, axis=(1, 2, 3))
-
-        return grad_pos
+        if self.patch_shift:
+            op_hat = torch.fft.fft2(op[:, 0])
+            return self.fourier_projections(gradF_o, op_hat, FIRST_ORDERS), op_hat
+        op_derivs = tuple(self.position_derivatives(op, pos, FIRST_ORDERS))
+        grad_pos = torch.stack([redot(gradF_o, t[:, 0], axis=(1, 2)) for t in op_derivs], dim=-1)
+        return grad_pos, op_derivs
 
     def calc_alpha_object(self, p, do1, do2, d, psi_far, dop2):
         """Step length for the object update"""
@@ -520,7 +553,7 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
         """Step length for the object and probe update"""
 
         top = -redot(do1, do2) - redot(dp1, dp2)
-        dp2 = self.parameter_group.probe.options.rho * dp2
+        dp2 = self.probe_rho(p) * dp2
 
         dm2 = dp2 * op + p * dop2
         d2m2 = 2 * dp2 * dop2
@@ -529,89 +562,160 @@ class BHReconstructor(AnalyticalIterativePtychographyReconstructor):
         return top / bottom
 
     def calc_alpha_object_probe_positions(
-        self, p, do1, dp1, dpos1, do2, dp2, dpos2, d, gradF, psi_far, op, dop2
+        self, p, do1, dp1, dpos1, do2, dp2, dpos2, d, gradF, psi_far, op, dop2, op_derivs
     ):
         """Step length for the object, probe and positions update"""
 
         top = -redot(do1, do2) - redot(dp1, dp2) - torch.sum(dpos1 * dpos2)
 
-        dp2 = self.parameter_group.probe.options.rho * dp2
+        dp2 = self.probe_rho(p) * dp2
         dpos2 = self.parameter_group.probe_positions.options.rho * dpos2
 
-        derivative = self.position_directional_derivative
-        dt2 = derivative(dop2, self.positions, dpos2, object_array=do2)
-        dt = derivative(op, self.positions, dpos2)
-        d2t = derivative(op, self.positions, dpos2, second_direction=dpos2)
-
-        dm2 = dp2 * op + p * (dop2 + dt)
-        d2m2 = p * (2 * dt2 + d2t) + 2 * dp2 * dop2 + 2 * dp2 * dt
-
-        Ldm2 = self.forward_model.free_space_propagator.propagate_forward(dm2)
-        bottom = redot(gradF, d2m2) + self.hessianF(psi_far, Ldm2, Ldm2, d)
-        return top / bottom
-
-    def calc_beta_object(self, p, d, psi_far, dop1, dop2):
-        """Step length for the CG direction with respect to the object"""
-
-        dm1 = p * dop1
-        dm2 = p * dop2
-
-        Ldm1 = self.forward_model.free_space_propagator.propagate_forward(dm1)
-        Ldm2 = self.forward_model.free_space_propagator.propagate_forward(dm2)
-
-        top = self.hessianF(psi_far, Ldm1, Ldm2, d)
+        a2 = dop2 + self.shift_derivative(op_derivs, dpos2)
+        Ldm2 = self.forward_model.free_space_propagator.propagate_forward(dp2 * op + p * a2)
         bottom = self.hessianF(psi_far, Ldm2, Ldm2, d)
+        del Ldm2
+
+        derivative = self.position_directional_derivative
+        s = 2 * derivative(dop2, self.positions, dpos2, object_array=do2)
+        s = s + derivative(op, self.positions, dpos2, second_direction=dpos2)
+        bottom += redot(gradF, p * s + 2 * dp2 * a2)
         return top / bottom
 
-    def calc_beta_object_probe(self, p, dp1, dp2, d, gradF, psi_far, op, dop1, dop2):
-        """Step length for the CG direction with respect to the object and probe"""
+    def calc_hessian3_object(self, p, d, psi_far, dop1, dop2):
+        """{B(g, g), B(g, eta), B(eta, eta)} for the object."""
 
-        dp1 = self.parameter_group.probe.options.rho * dp1
-        dp2 = self.parameter_group.probe.options.rho * dp2
+        propagate = self.forward_model.free_space_propagator.propagate_forward
+        Ldm1 = propagate(p * dop1)
+        Ldm2 = propagate(p * dop2)
+        return self.hessianF3(psi_far, Ldm1, Ldm2, d)
 
-        dm1 = dp1 * op + p * dop1
-        dm2 = dp2 * op + p * dop2
+    def calc_hessian3_object_probe(self, p, dp1, dp2, d, gradF, psi_far, op, dop1, dop2):
+        """{B(g, g), B(g, eta), B(eta, eta)} for the object and probe."""
 
-        d2m1 = dp1 * dop2 + dp2 * dop1
-        d2m2 = 2 * dp2 * dop2
+        dp1 = self.probe_rho(p) * dp1
+        dp2 = self.probe_rho(p) * dp2
 
-        Ldm1 = self.forward_model.free_space_propagator.propagate_forward(dm1)
-        Ldm2 = self.forward_model.free_space_propagator.propagate_forward(dm2)
+        propagate = self.forward_model.free_space_propagator.propagate_forward
+        Ldm1 = propagate(dp1 * op + p * dop1)
+        Ldm2 = propagate(dp2 * op + p * dop2)
+        h11, h12, h22 = self.hessianF3(psi_far, Ldm1, Ldm2, d)
+        del Ldm1, Ldm2
 
-        top = redot(gradF, d2m1) + self.hessianF(psi_far, Ldm1, Ldm2, d)
-        bottom = redot(gradF, d2m2) + self.hessianF(psi_far, Ldm2, Ldm2, d)
-        return top / bottom
+        p11, p12, p22 = self.probe_terms(gradF, dp1, dp2, dop1, dop2)
+        return h11 + p11, h12 + p12, h22 + p22
 
-    def calc_beta_object_probe_positions(
-        self, p, dp1, dp2, dpos1, dpos2, d, gradF, psi_far, op, dop1, dop2,
-        *, do1=None, do2=None,
+    def calc_hessian3_object_probe_positions(
+        self, p, dp1, dp2, dpos1, dpos2, d, gradF, psi_far, op, dop1, dop2, op_derivs, projections
     ):
-        """Step length for the CG direction with respect to the object, probe and positions"""
+        """{B(g, g), B(g, eta), B(eta, eta)} for the object, probe and positions."""
 
-        dp1 = self.parameter_group.probe.options.rho * dp1
-        dp2 = self.parameter_group.probe.options.rho * dp2
+        dp1 = self.probe_rho(p) * dp1
+        dp2 = self.probe_rho(p) * dp2
 
         dpos1 = self.parameter_group.probe_positions.options.rho * dpos1
         dpos2 = self.parameter_group.probe_positions.options.rho * dpos2
 
-        derivative = self.position_directional_derivative
-        dt12 = derivative(dop1, self.positions, dpos2, object_array=do1)
-        dt21 = derivative(dop2, self.positions, dpos1, object_array=do2)
-        dt22 = derivative(dop2, self.positions, dpos2, object_array=do2)
-        dt1 = derivative(op, self.positions, dpos1)
-        dt2 = derivative(op, self.positions, dpos2)
-        d2t1 = derivative(op, self.positions, dpos1, second_direction=dpos2)
-        d2t2 = derivative(op, self.positions, dpos2, second_direction=dpos2)
+        propagate = self.forward_model.free_space_propagator.propagate_forward
 
-        dm1 = dp1 * op + p * (dop1 + dt1)
-        dm2 = dp2 * op + p * (dop2 + dt2)
+        # first order: dop_i + D_i op
+        a1 = dop1 + self.shift_derivative(op_derivs, dpos1)
+        a2 = dop2 + self.shift_derivative(op_derivs, dpos2)
+        Ldm1 = propagate(dp1 * op + p * a1)
+        Ldm2 = propagate(dp2 * op + p * a2)
+        p11, p12, p22 = self.probe_terms(gradF, dp1, dp2, a1, a2)
+        del a1, a2
+        h11, h12, h22 = self.hessianF3(psi_far, Ldm1, Ldm2, d)
+        del Ldm1, Ldm2
 
-        d2m1 = p * (dt12 + dt21 + d2t1) + dp1 * (dop2 + dt2) + dp2 * (dop1 + dt1)
-        d2m2 = p * (2 * dt22 + d2t2) + 2 * dp2 * dop2 + 2 * dp2 * dt2
+        # second order: <gradF, p D_j dop_i> and <gradF, p D_i D_j op> from per-position
+        # projections of the base derivatives
+        r_op, r1, r2 = projections
 
-        Ldm1 = self.forward_model.free_space_propagator.propagate_forward(dm1)
-        Ldm2 = self.forward_model.free_space_propagator.propagate_forward(dm2)
+        h11 += p11 + 2 * torch.sum(r1 * dpos1) + self.second_order_term(r_op, dpos1, dpos1)
+        h12 += p12 + torch.sum(r1 * dpos2) + torch.sum(r2 * dpos1)
+        h12 += self.second_order_term(r_op, dpos1, dpos2)
+        h22 += p22 + 2 * torch.sum(r2 * dpos2) + self.second_order_term(r_op, dpos2, dpos2)
+        return h11, h12, h22
 
-        top = redot(gradF, d2m1) + self.hessianF(psi_far, Ldm1, Ldm2, d)
-        bottom = redot(gradF, d2m2) + self.hessianF(psi_far, Ldm2, Ldm2, d)
-        return top / bottom
+    def probe_terms(self, gradF, dp1, dp2, a1, a2):
+        """<gradF, 2 dp1 a1>, <gradF, dp1 a2 + dp2 a1>, <gradF, 2 dp2 a2>, using
+        redot(gradF, dp a) = redot(sum_n conj(a_n) gradF_n, dp)."""
+        g1 = self.gradient_p(a1, gradF)
+        g2 = self.gradient_p(a2, gradF)
+        return 2 * redot(g1, dp1), redot(g2, dp1) + redot(g1, dp2), 2 * redot(g2, dp2)
+
+    @property
+    def patch_shift(self):
+        """True if positions shift probe-sized patches by FFT rather than the full object."""
+        return self.forward_model.resolved_shift_operator != ShiftOperators.FULL_OBJECT
+
+    def wavenumbers(self, x):
+        """FFT derivative factors 2*pi*i*f_y (column) and 2*pi*i*f_x (row) for the grid of x."""
+        h, w = x.shape[-2:]
+        fy = torch.fft.fftfreq(h, device=x.device, dtype=x.real.dtype)
+        fx = torch.fft.fftfreq(w, device=x.device, dtype=x.real.dtype)
+        return 2j * torch.pi * fy[:, None], 2j * torch.pi * fx
+
+    def position_derivatives(self, patches, positions, orders, object_array=None):
+        """Yield d^(m+n) S / dq_y^m dq_x^n of the sampled object for each (m, n) in orders."""
+        if self.forward_model.resolved_shift_operator == ShiftOperators.FULL_OBJECT:
+            for order in orders:
+                yield self.forward_model.object_sampling_derivative(positions, order, object_array)
+            return
+        ky = 2j * torch.pi * torch.fft.fftfreq(patches.shape[-2], device=patches.device)
+        kx = 2j * torch.pi * torch.fft.fftfreq(patches.shape[-1], device=patches.device)
+        ky, kx = ky[:, None], kx[None, :]
+        f = torch.fft.fft2(patches)
+        for m, n in orders:
+            yield torch.fft.ifft2(f * (ky**m * kx**n))
+
+    def shift_derivative(self, op_derivs, dpos):
+        """First position derivative of the patches along per-position dpos, from `op_derivs`."""
+        dy, dx = dpos[:, 0, None, None], dpos[:, 1, None, None]
+        if self.patch_shift:
+            ky, kx = self.wavenumbers(op_derivs)
+            return torch.fft.ifft2(op_derivs * (ky * dy + kx * dx))[:, None]
+        sy, sx = op_derivs
+        return dy[:, None] * sy + dx[:, None] * sx
+
+    def hessian_position_projections(self, gradF_o, op, op_derivs, *directions):
+        """Projections of gradF_o on D_i D_j S and on D_i dop for each (dop, do) direction."""
+        if self.patch_shift:
+            r_op = self.fourier_projections(gradF_o, op_derivs, SECOND_ORDERS)
+        else:
+            r_op = self.position_projections(gradF_o, op, SECOND_ORDERS)
+        r_dirs = [
+            self.position_projections(gradF_o, dop, FIRST_ORDERS, do) for dop, do in directions
+        ]
+        return r_op, *r_dirs
+
+    def position_projections(self, gradF_o, patches, orders, object_array=None):
+        """Per-position <gradF_o, d^(m+n) S> per order, (batch, len(orders)); for the patch
+        operator gradF_o is given as fft2."""
+        if self.patch_shift:
+            return self.fourier_projections(gradF_o, torch.fft.fft2(patches[:, 0]), orders)
+        return torch.stack(
+            [
+                redot(gradF_o, t[:, 0], axis=(1, 2))
+                for t in self.position_derivatives(patches, self.positions, orders, object_array)
+            ],
+            dim=-1,
+        )
+
+    def fourier_projections(self, g_hat, s_hat, orders):
+        """`position_projections` by Parseval from g_hat = fft2(gradF_o) and s_hat = fft2(S)."""
+        ky, kx = self.wavenumbers(s_hat)
+        k = torch.stack([ky**m * kx**n for m, n in orders])
+        # sum Re(q k) = sum(q.real k.real - q.imag k.imag), as one matmul over pixels
+        k = torch.stack([k.real, -k.imag], dim=-1).reshape(len(orders), -1)
+        q = torch.conj(g_hat) * s_hat
+        return torch.view_as_real(q).reshape(q.shape[0], -1) @ k.T / q[0].numel()
+
+    def second_order_term(self, r, a, b):
+        """sum_n of <gradF, p D_a D_b S> from second-derivative projections r (batch, 3)."""
+        return torch.sum(
+            a[:, 0] * b[:, 0] * r[:, 0]
+            + (a[:, 0] * b[:, 1] + a[:, 1] * b[:, 0]) * r[:, 1]
+            + a[:, 1] * b[:, 1] * r[:, 2]
+        )

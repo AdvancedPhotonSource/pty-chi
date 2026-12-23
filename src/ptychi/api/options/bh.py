@@ -2,16 +2,12 @@
 # Full license accessible at https://github.com//AdvancedPhotonSource/pty-chi/blob/main/LICENSE
 
 from dataclasses import field
-import logging
 from pydantic import Field as PydanticField
 from pydantic.dataclasses import dataclass
 
 import ptychi.api.options.base as base
 import ptychi.api.options.task as task_options
 import ptychi.api.enums as enums
-
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -35,37 +31,17 @@ class BHObjectOptions(base.ObjectOptions):
 @dataclass
 class BHProbeOptions(base.ProbeOptions):
     rho: float = PydanticField(default=1, gt=0)
-    """   
-    Scaling factor for the probe variable relative to the object variable.
-    It addresses numerical instabilities caused by disparities in gradient magnitudes between variables, 
-    ensuring balanced convergence. The optimal value of rho is currently determined experimentally, 
-    based on how closely the initial guess aligns with the final solution.
-    For near-field ptychography, a typical value is 1, while for far-field ptychography, it is 0.1.
     """
-
-    def check(self, options: "BHOptions"):
-        super().check(options)
-        if self.optimizable:
-            # TODO: Remove this warning in 2.8.0 (two releases after 2.6.0).
-            logger.warning(
-                "Pty-Chi 2.6.0 changed the scaling of `probe_options.rho` in BH. "
-                "When migrating a tuned value from the old default FourierPropagator, "
-                "multiply it by sqrt(H*W), matching the probe-amplitude conversion. "
-                "Fresnel/Fraunhofer conversion depends on geometry and may require "
-                "retuning; angular-spectrum units are unchanged. "
-                "See https://github.com/AdvancedPhotonSource/pty-chi/discussions/90"
-            )
+    Step weight of the probe relative to the object, in units of the RMS probe amplitude
+    (dimensionless).
+    """
 
 
 @dataclass
 class BHProbePositionOptions(base.ProbePositionOptions):
     rho: float = PydanticField(default=0.1, gt=0)
-    """   
-    Scaling factor for the probe positions relative to the object variable.
-    It addresses numerical instabilities caused by disparities in gradient magnitudes between variables, 
-    ensuring balanced convergence. The optimal value of rho is currently determined experimentally, 
-    based on how closely the initial guess aligns with the final solution.
-    For near-field ptychography, a typical value is 0.1, while for far-field ptychography, it is 1.
+    """
+    Step weight of the probe positions relative to the object, in pixels.
     """
 
 

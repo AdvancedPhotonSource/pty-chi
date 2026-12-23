@@ -71,7 +71,10 @@ def test_bh_resampled_step_matches_autograd_curvature(task):
         if task.probe.optimizable:
             parameters.append(task.probe.tensor.data)
             directions.append(
-                torch.view_as_real(task.probe.options.rho * reconstructor.eta_p)[None]
+                torch.view_as_real(
+                    reconstructor.probe_rho(task.probe.get_opr_mode(0).detach())
+                    * reconstructor.eta_p
+                )[None]
             )
 
         prediction = reconstructor.forward_model(indices)

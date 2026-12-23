@@ -304,7 +304,7 @@ def test_bh_response_update_matches_autograd_curvature():
     parameters = [task.object.tensor.data, task.probe.tensor.data]
     directions = [
         torch.view_as_real(rec.eta_o)[None],
-        torch.view_as_real(task.probe.options.rho * rec.eta_p)[None],
+        torch.view_as_real(rec.probe_rho(task.probe.get_opr_mode(0).detach()) * rec.eta_p)[None],
     ]
     gradients = torch.autograd.grad(loss, parameters, create_graph=True)
     slope = sum((gradient * direction).sum() for gradient, direction in zip(gradients, directions))

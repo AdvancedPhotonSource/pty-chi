@@ -292,7 +292,10 @@ def test_bh_gradients_and_joint_curvature(method, resample):
         parameters = [task.object.tensor.data, task.probe.tensor.data, task.probe_positions.tensor]
         directions = [
             torch.view_as_real(reconstructor.eta_o)[None],
-            torch.view_as_real(task.probe.options.rho * reconstructor.eta_p)[None],
+            torch.view_as_real(
+                reconstructor.probe_rho(task.probe.get_opr_mode(0).detach())
+                * reconstructor.eta_p
+            )[None],
             model.probe_displacements_to_object_pixels(
                 task.probe_positions.options.rho * reconstructor.eta_pos
             ),

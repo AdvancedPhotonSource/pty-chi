@@ -638,8 +638,14 @@ def redot(a, b, axis=None):
     """
     Real part of the dot product of 2 arrays
     """
-    res = torch.sum(reprod(a, b), axis=axis)
-    return res
+    batched = axis == tuple(range(1, a.ndim))
+    if not (axis is None or batched) or a.shape != b.shape or a.dtype != b.dtype:
+        return torch.sum(reprod(a, b), dim=axis)
+    a, b = torch.view_as_real(a.resolve_conj()), torch.view_as_real(b.resolve_conj())
+    if axis is None:
+        return torch.dot(a.reshape(-1), b.reshape(-1))
+    n = a.shape[0]
+    return torch.bmm(a.reshape(n, 1, -1), b.reshape(n, -1, 1)).view(n)
 
 
 def mad(x: torch.Tensor, dim=None):
